@@ -1,0 +1,6 @@
+{
+  "name": "Logo Motion Studio",
+  "description": "Genera loops animados en MP4 y GIF a partir de texto o logotipos personalizables con efectos de contorno, fondo tornasol y editor de fuentes TTF.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

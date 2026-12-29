@@ -1,0 +1,510 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AlertCircle, CheckCircle2, X } from 'lucide-react';
+import {
+  DEFAULT_CONFIG,
+  ExportFormat,
+  STUDIO_PRESETS,
+  StudioConfig,
+  StudioPreset,
+  normalizeConfig,
+  parseProjectJson,
+  serializeProject,
+} from './engine/config';
+import { ExportProgress, ExportResult, runStudioExport } from './engine/exporter';
+import { TopBar } from './components/TopBar';
+import { LeftSourcePanel } from './components/LeftSourcePanel';
+import { StagePreview } from './components/StagePreview';
+import { InspectorPanel } from './components/InspectorPanel';
+import { FontStudioModal } from './components/FontStudioModal';
+
+const STORAGE_KEY = 'logo-motion-studio-draft-v1';
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error('No se pudo leer el archivo seleccionado.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function arrayBufferToDataUrl(buffer: ArrayBuffer, mime: string): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return `data:${mime};base64,${btoa(binary)}`;
+}
+
+function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer {
+  const comma = dataUrl.indexOf(',');
+  if (comma === -1) throw new Error('Data URL inválido.');
+  const b64 = dataUrl.slice(comma + 1);
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('La imagen no pudo decodificarse. Usa PNG, JPEG o WebP.'));
+    img.src = src;
+  });
+}
+
+interface Notice {
+  kind: 'info' | 'error';
+  message: string;
+}
+
+export default function App() {
+  const [projectName, setProjectName] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as { projectName?: string };
+        if (parsed.projectName) return parsed.projectName;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'Visual Escenario';
+  });
+
+  const [config, setConfig] = useState<StudioConfig>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as { config?: Record<string, unknown> };
+        if (parsed.config) {
+          const restored = normalizeConfig({ ...parsed.config, source: 'text', useCustomFont: false });
+          return restored;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return { ...DEFAULT_CONFIG };
+  });
+
+  const [activePresetId, setActivePresetId] = useState<string | null>('orange_pulse');
+  const [exportFormat, setExportFormat] = useState<ExportFormat>('mp4');
+
+  const [logoImage, setLogoImage] = useState<HTMLImageElement | null>(null);
+  const [logoDataUrl, setLogoDataUrl] = useState<string | null>(null);
+  const [logoFileName, setLogoFileName] = useState<string>('');
+
+  const [customFontFamily, setCustomFontFamily] = useState<string | null>(null);
+  const [customFontDataUrl, setCustomFontDataUrl] = useState<string | null>(null);
+  const [fontVersion, setFontVersion] = useState(0);
+
+  const [isFontStudioOpen, setIsFontStudioOpen] = useState(false);
+  const [ffmpegAvailable, setFfmpegAvailable] = useState<boolean | null>(null);
+
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
+  const [exportResult, setExportResult] = useState<ExportResult | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
+
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  // Check server FFmpeg capability once at boot
+  useEffect(() => {
+    let active = true;
+    fetch('/api/health')
+      .then((r) => r.json())
+      .then((data: { ffmpeg?: boolean }) => {
+        if (active) setFfmpegAvailable(Boolean(data.ffmpeg));
+      })
+      .catch(() => {
+        if (active) setFfmpegAvailable(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Re-trigger canvas render once Google Fonts finish loading
+  useEffect(() => {
+    let mounted = true;
+    document.fonts?.ready.then(() => {
+      if (mounted) setFontVersion((v) => v + 1);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  // Persist lightweight draft config in localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ projectName, config: { ...config, useCustomFont: false } })
+      );
+    } catch {
+      // ignore quota errors
+    }
+  }, [projectName, config]);
+
+  // Auto-dismiss info notices
+  useEffect(() => {
+    if (!notice || notice.kind === 'error') return;
+    const t = setTimeout(() => setNotice(null), 4200);
+    return () => clearTimeout(t);
+  }, [notice]);
+
+  const handlePatchConfig = useCallback((patch: Partial<StudioConfig>) => {
+    setConfig((prev) => ({ ...prev, ...patch }));
+    setActivePresetId(null);
+    setExportResult(null);
+    setExportError(null);
+  }, []);
+
+  const handleApplyPreset = useCallback((preset: StudioPreset) => {
+    setConfig((prev) => ({
+      ...prev,
+      typo_shape: 'none',
+      typo_fill_mode: DEFAULT_CONFIG.typo_fill_mode,
+      typo_density: DEFAULT_CONFIG.typo_density,
+      typo_outline: false,
+      text_slant: 0,
+      mode_3d: 'none',
+      material_3d: DEFAULT_CONFIG.material_3d,
+      spin_3d: DEFAULT_CONFIG.spin_3d,
+      tilt_3d: DEFAULT_CONFIG.tilt_3d,
+      repeat_3d: DEFAULT_CONFIG.repeat_3d,
+      scale_3d: DEFAULT_CONFIG.scale_3d,
+      ...preset.patch,
+      effects: (preset.patch.effects ?? []).map((layer) => ({ ...layer })),
+    }));
+    setActivePresetId(preset.id);
+    setExportResult(null);
+    setExportError(null);
+  }, []);
+
+  const handleResetInspector = useCallback(() => {
+    const defaultPreset = STUDIO_PRESETS[0];
+    setConfig((prev) => ({
+      ...DEFAULT_CONFIG,
+      text: prev.text,
+      source: prev.source,
+      width: prev.width,
+      height: prev.height,
+      fps: prev.fps,
+      duration: prev.duration,
+      useCustomFont: prev.useCustomFont,
+      customFontLabel: prev.customFontLabel,
+      ...defaultPreset.patch,
+      effects: [],
+    }));
+    setActivePresetId(defaultPreset.id);
+    setExportResult(null);
+  }, []);
+
+  const registerFontBuffer = useCallback(async (buffer: ArrayBuffer, label: string) => {
+    const family = `StageCustomFont_${Date.now()}`;
+    const face = new FontFace(family, buffer.slice(0));
+    await face.load();
+    document.fonts.add(face);
+    setCustomFontFamily(family);
+    setCustomFontDataUrl(arrayBufferToDataUrl(buffer, 'font/ttf'));
+    setConfig((prev) => ({
+      ...prev,
+      useCustomFont: true,
+      customFontLabel: label.slice(0, 48),
+      source: 'text',
+    }));
+    setFontVersion((v) => v + 1);
+  }, []);
+
+  const handleUploadLogo = useCallback(async (file: File) => {
+    setNotice(null);
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setNotice({ kind: 'error', message: 'El logotipo supera el límite de 20 MB.' });
+      return;
+    }
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setNotice({ kind: 'error', message: 'Formato no compatible. Usa PNG, JPEG o WebP.' });
+      return;
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const img = await loadImageElement(dataUrl);
+      if (img.naturalWidth * img.naturalHeight > 24_000_000) {
+        throw new Error('La imagen supera el máximo de 24 megapíxeles.');
+      }
+      setLogoImage(img);
+      setLogoDataUrl(dataUrl);
+      setLogoFileName(file.name);
+      setConfig((prev) => ({ ...prev, source: 'logo' }));
+      setExportResult(null);
+      setNotice({ kind: 'info', message: `Logotipo "${file.name}" cargado correctamente.` });
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'No se pudo cargar el logotipo.',
+      });
+    }
+  }, []);
+
+  const handleClearLogo = useCallback(() => {
+    setLogoImage(null);
+    setLogoDataUrl(null);
+    setLogoFileName('');
+    setExportResult(null);
+  }, []);
+
+  const handleUploadFont = useCallback(
+    async (file: File) => {
+      setNotice(null);
+      if (file.size > MAX_UPLOAD_BYTES) {
+        setNotice({ kind: 'error', message: 'La fuente supera el límite de 20 MB.' });
+        return;
+      }
+      try {
+        const buffer = await file.arrayBuffer();
+        await registerFontBuffer(buffer, file.name);
+        setNotice({ kind: 'info', message: `Fuente "${file.name}" aplicada.` });
+      } catch {
+        setNotice({
+          kind: 'error',
+          message: 'No se pudo cargar la tipografía. Comprueba que sea un archivo TTF/OTF válido.',
+        });
+      }
+    },
+    [registerFontBuffer]
+  );
+
+  const handleClearCustomFont = useCallback(() => {
+    setCustomFontFamily(null);
+    setCustomFontDataUrl(null);
+    setConfig((prev) => ({ ...prev, useCustomFont: false, customFontLabel: '' }));
+  }, []);
+
+  const handleSaveProject = useCallback(() => {
+    try {
+      const validCfg = normalizeConfig(config);
+      const json = serializeProject({
+        schema: 1,
+        name: projectName.trim() || 'Visual Escenario',
+        config: validCfg,
+        assets: {
+          ...(logoDataUrl ? { logoDataUrl, logoName: logoFileName || 'logo.png' } : {}),
+          ...(customFontDataUrl
+            ? { fontDataUrl: customFontDataUrl, fontName: validCfg.customFontLabel || 'custom.ttf' }
+            : {}),
+        },
+      });
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const slug =
+        (projectName.trim() || 'logo-motion')
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, '-')
+          .replace(/^-|-$/g, '') || 'logo-motion';
+      a.href = url;
+      a.download = `${slug}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setNotice({ kind: 'info', message: 'Proyecto JSON guardado con ajustes y recursos.' });
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'No se pudo guardar el proyecto.',
+      });
+    }
+  }, [config, projectName, logoDataUrl, logoFileName, customFontDataUrl]);
+
+  const handleOpenProjectFile = useCallback(async (file: File) => {
+    setNotice(null);
+    try {
+      const text = await file.text();
+      const project = parseProjectJson(text);
+
+      // Validate embedded assets BEFORE mutating current working project
+      let nextLogoImg: HTMLImageElement | null = null;
+      if (project.assets.logoDataUrl) {
+        nextLogoImg = await loadImageElement(project.assets.logoDataUrl);
+      }
+
+      let nextFontFamily: string | null = null;
+      if (project.assets.fontDataUrl) {
+        const buf = dataUrlToArrayBuffer(project.assets.fontDataUrl);
+        const fam = `StageImportedFont_${Date.now()}`;
+        const face = new FontFace(fam, buf);
+        await face.load();
+        document.fonts.add(face);
+        nextFontFamily = fam;
+      }
+
+      setProjectName(project.name);
+      setLogoImage(nextLogoImg);
+      setLogoDataUrl(project.assets.logoDataUrl ?? null);
+      setLogoFileName(project.assets.logoName ?? '');
+      setCustomFontFamily(nextFontFamily);
+      setCustomFontDataUrl(project.assets.fontDataUrl ?? null);
+      setConfig({
+        ...project.config,
+        useCustomFont: Boolean(nextFontFamily && project.config.useCustomFont),
+      });
+      setActivePresetId(null);
+      setExportResult(null);
+      setExportError(null);
+      setFontVersion((v) => v + 1);
+      setNotice({ kind: 'info', message: `Proyecto "${project.name}" abierto correctamente.` });
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Archivo de proyecto inválido o corrupto.',
+      });
+    }
+  }, []);
+
+  const handleStartExport = useCallback(async () => {
+    if (isExporting) return;
+    setExportError(null);
+    setExportResult(null);
+    setIsExporting(true);
+    setExportProgress({
+      stage: 'rendering',
+      percent: 0,
+      frame: 0,
+      totalFrames: config.duration * config.fps,
+    });
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    try {
+      const result = await runStudioExport({
+        config,
+        format: exportFormat,
+        projectName,
+        logoImage,
+        customFontFamily,
+        signal: controller.signal,
+        onProgress: setExportProgress,
+      });
+      setExportResult(result);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setExportError('Exportación cancelada.');
+      } else {
+        setExportError(err instanceof Error ? err.message : 'Error durante la exportación.');
+      }
+    } finally {
+      abortControllerRef.current = null;
+      setIsExporting(false);
+      setExportProgress(null);
+    }
+  }, [isExporting, config, exportFormat, projectName, logoImage, customFontFamily]);
+
+  const handleCancelExport = useCallback(() => {
+    abortControllerRef.current?.abort();
+  }, []);
+
+  return (
+    <div className="min-h-screen lg:h-screen flex flex-col bg-[#0d0e11] text-[#f2efe9] overflow-x-hidden lg:overflow-hidden">
+      <TopBar
+        projectName={projectName}
+        onProjectNameChange={setProjectName}
+        onOpenProjectFile={handleOpenProjectFile}
+        onSaveProject={handleSaveProject}
+        onOpenFontStudio={() => setIsFontStudioOpen(true)}
+        onTriggerExport={handleStartExport}
+        isExporting={isExporting}
+      />
+
+      {notice && (
+        <div
+          role={notice.kind === 'error' ? 'alert' : 'status'}
+          className={`px-4 sm:px-6 py-2 text-xs flex items-center justify-between gap-3 border-b shrink-0 ${
+            notice.kind === 'error'
+              ? 'bg-red-950/60 border-red-500/30 text-red-200'
+              : 'bg-emerald-950/50 border-emerald-500/25 text-emerald-200'
+          }`}
+        >
+          <span className="inline-flex items-center gap-2">
+            {notice.kind === 'error' ? (
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            ) : (
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            )}
+            <span>{notice.message}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            aria-label="Cerrar aviso"
+            className="p-0.5 hover:opacity-80"
+          >
+            <X className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row">
+        <LeftSourcePanel
+          config={config}
+          activePresetId={activePresetId}
+          logoPreviewUrl={logoDataUrl}
+          logoFileName={logoFileName}
+          onPatchConfig={handlePatchConfig}
+          onApplyPreset={handleApplyPreset}
+          onUploadLogo={handleUploadLogo}
+          onClearLogo={handleClearLogo}
+          onUploadFont={handleUploadFont}
+          onClearCustomFont={handleClearCustomFont}
+          onOpenFontStudio={() => setIsFontStudioOpen(true)}
+        />
+
+        <StagePreview
+          config={config}
+          logoImage={logoImage}
+          customFontFamily={customFontFamily}
+          fontVersion={fontVersion}
+          exportFormat={exportFormat}
+          onExportFormatChange={(fmt) => {
+            setExportFormat(fmt);
+            setExportResult(null);
+            setExportError(null);
+          }}
+          onPatchConfig={handlePatchConfig}
+          onStartExport={handleStartExport}
+          onCancelExport={handleCancelExport}
+          isExporting={isExporting}
+          exportProgress={exportProgress}
+          exportResult={exportResult}
+          exportError={exportError}
+          ffmpegAvailable={ffmpegAvailable}
+        />
+
+        <InspectorPanel
+          config={config}
+          onPatchConfig={handlePatchConfig}
+          onResetInspector={handleResetInspector}
+        />
+      </div>
+
+      <FontStudioModal
+        isOpen={isFontStudioOpen}
+        onClose={() => setIsFontStudioOpen(false)}
+        onApplyCompiledFont={async ({ buffer, familyName }) => {
+          await registerFontBuffer(buffer, familyName);
+          setNotice({ kind: 'info', message: `Tipografía "${familyName}" aplicada al escenario.` });
+        }}
+      />
+    </div>
+  );
+}

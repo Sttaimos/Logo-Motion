@@ -1,0 +1,1251 @@
+/**
+ * Pure configuration schema, validation, periodic motion math, presets,
+ * and portable project serialization for Logo Motion Studio.
+ */
+
+import { EffectLayer, EffectType, createEffectLayer, normalizeEffectLayers } from './effects';
+import {
+  TypoFillMode,
+  TypoShape,
+  VALID_TYPO_FILL_MODES,
+  VALID_TYPO_SHAPES,
+} from './typoArt';
+import {
+  Material3D,
+  Mode3D,
+  VALID_MATERIALS_3D,
+  VALID_MODES_3D,
+} from './scene3dMath';
+
+export type SourceMode = 'text' | 'logo';
+export type BuiltinFont =
+  | 'bold'
+  | 'condensed'
+  | 'serif'
+  | 'mono'
+  | 'wide'
+  | 'retro'
+  | 'brutalist'
+  | 'cyber'
+  | 'script'
+  | 'pixel';
+export type TextCase = 'none' | 'upper' | 'lower';
+export type TextAlign = 'center' | 'left' | 'right';
+export type BackgroundMode = 'tornasol' | 'gradient' | 'solid' | 'black';
+export type ExportFormat = 'mp4' | 'gif';
+export type PresetCategory = 'all' | '3d' | 'classic' | 'glitch' | 'liquid' | 'kinetic' | 'pattern';
+
+export const BUILTIN_FONTS: { value: BuiltinFont; label: string }[] = [
+  { value: 'bold', label: 'Display Bold' },
+  { value: 'condensed', label: 'Condensada' },
+  { value: 'brutalist', label: 'Industrial Poster' },
+  { value: 'wide', label: 'Extended Syne' },
+  { value: 'serif', label: 'Editorial Serif' },
+  { value: 'mono', label: 'Monoespaciada' },
+  { value: 'cyber', label: 'Tech Orbitron' },
+  { value: 'retro', label: 'Retro Funk' },
+  { value: 'script', label: 'Brush Escénico' },
+  { value: 'pixel', label: 'Arcade Pixel' },
+];
+
+export interface StudioConfig {
+  text: string;
+  source: SourceMode;
+  font: BuiltinFont;
+  useCustomFont: boolean;
+  customFontLabel: string;
+  width: number;
+  height: number;
+  fps: number;
+  duration: number;
+  scale: number;
+  tracking: number;
+  line_gap: number;
+  x: number;
+  y: number;
+  tilt: number;
+  thickness: number;
+  color: string;
+  outline_color: string;
+  fill_min: number;
+  fill_max: number;
+  fill_cycles: number;
+  drift: number;
+  pulse: number;
+  cycles: number;
+  glow: number;
+  depth: number;
+  bg_a: string;
+  bg_b: string;
+  bg_c: string;
+  background: BackgroundMode;
+  shimmer: number;
+  light_speed: number;
+  light: number;
+  grain: number;
+  particles: number;
+  vignette: number;
+  logo_remove_bg: boolean;
+  logo_threshold: number;
+  logo_tint: boolean;
+  seed: number;
+  text_case: TextCase;
+  text_align: TextAlign;
+  text_slant: number;
+  text_weight: number;
+  typo_shape: TypoShape;
+  typo_fill_mode: TypoFillMode;
+  typo_density: number;
+  typo_outline: boolean;
+  mode_3d: Mode3D;
+  material_3d: Material3D;
+  spin_3d: number;
+  tilt_3d: number;
+  repeat_3d: number;
+  scale_3d: number;
+  effects: EffectLayer[];
+}
+
+export const TAU = Math.PI * 2;
+
+export const DEFAULT_CONFIG: StudioConfig = {
+  text: 'NACHO\nQUIRARTE',
+  source: 'text',
+  font: 'bold',
+  useCustomFont: false,
+  customFontLabel: '',
+  width: 1920,
+  height: 1080,
+  fps: 30,
+  duration: 6,
+  scale: 78,
+  tracking: 0,
+  line_gap: -8,
+  x: 50,
+  y: 50,
+  tilt: 0,
+  thickness: 3,
+  color: '#f4e8d5',
+  outline_color: '#fff3db',
+  fill_min: 0,
+  fill_max: 94,
+  fill_cycles: 1,
+  drift: 12,
+  pulse: 1.5,
+  cycles: 1,
+  glow: 35,
+  depth: 0,
+  bg_a: '#171013',
+  bg_b: '#a54e23',
+  bg_c: '#47606e',
+  background: 'tornasol',
+  shimmer: 65,
+  light_speed: 1,
+  light: 30,
+  grain: 9,
+  particles: 12,
+  vignette: 48,
+  logo_remove_bg: false,
+  logo_threshold: 35,
+  logo_tint: false,
+  seed: 19,
+  text_case: 'none',
+  text_align: 'center',
+  text_slant: 0,
+  text_weight: 700,
+  typo_shape: 'none',
+  typo_fill_mode: 'fill',
+  typo_density: 55,
+  typo_outline: false,
+  mode_3d: 'none',
+  material_3d: 'chrome',
+  spin_3d: 1,
+  tilt_3d: 18,
+  repeat_3d: 2,
+  scale_3d: 100,
+  effects: [],
+};
+
+type NumericConfigKey =
+  | 'width'
+  | 'height'
+  | 'fps'
+  | 'duration'
+  | 'scale'
+  | 'tracking'
+  | 'line_gap'
+  | 'x'
+  | 'y'
+  | 'tilt'
+  | 'thickness'
+  | 'fill_min'
+  | 'fill_max'
+  | 'fill_cycles'
+  | 'drift'
+  | 'pulse'
+  | 'cycles'
+  | 'glow'
+  | 'depth'
+  | 'shimmer'
+  | 'light_speed'
+  | 'light'
+  | 'grain'
+  | 'particles'
+  | 'vignette'
+  | 'logo_threshold'
+  | 'seed'
+  | 'text_slant'
+  | 'text_weight'
+  | 'typo_density'
+  | 'spin_3d'
+  | 'tilt_3d'
+  | 'repeat_3d'
+  | 'scale_3d';
+
+export const RANGES: Record<NumericConfigKey, [number, number]> = {
+  width: [320, 3840],
+  height: [320, 3840],
+  fps: [10, 60],
+  duration: [1, 15],
+  scale: [10, 95],
+  tracking: [-12, 40],
+  line_gap: [-30, 60],
+  x: [10, 90],
+  y: [10, 90],
+  tilt: [-12, 12],
+  thickness: [0, 12],
+  fill_min: [0, 100],
+  fill_max: [0, 100],
+  fill_cycles: [1, 4],
+  drift: [0, 50],
+  pulse: [0, 6],
+  cycles: [1, 4],
+  glow: [0, 100],
+  depth: [0, 24],
+  shimmer: [0, 100],
+  light_speed: [1, 4],
+  light: [0, 100],
+  grain: [0, 40],
+  particles: [0, 80],
+  vignette: [0, 100],
+  logo_threshold: [0, 180],
+  seed: [0, 999999],
+  text_slant: [-20, 20],
+  text_weight: [400, 900],
+  typo_density: [10, 100],
+  spin_3d: [1, 4],
+  tilt_3d: [-45, 45],
+  repeat_3d: [1, 6],
+  scale_3d: [50, 160],
+};
+
+const INT_KEYS = new Set<NumericConfigKey>([
+  'width',
+  'height',
+  'fps',
+  'duration',
+  'fill_cycles',
+  'cycles',
+  'light_speed',
+  'particles',
+  'seed',
+  'text_weight',
+  'typo_density',
+  'spin_3d',
+  'repeat_3d',
+  'scale_3d',
+]);
+
+const COLOR_KEYS = ['color', 'outline_color', 'bg_a', 'bg_b', 'bg_c'] as const;
+const VALID_SOURCES: readonly SourceMode[] = ['text', 'logo'];
+const VALID_BACKGROUNDS: readonly BackgroundMode[] = ['tornasol', 'gradient', 'solid', 'black'];
+const VALID_FONTS: readonly BuiltinFont[] = BUILTIN_FONTS.map((f) => f.value);
+const VALID_TEXT_CASES: readonly TextCase[] = ['none', 'upper', 'lower'];
+const VALID_TEXT_ALIGNS: readonly TextAlign[] = ['center', 'left', 'right'];
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+export function hexToRgb(hex: string): [number, number, number] {
+  if (!HEX_COLOR_RE.test(hex)) {
+    throw new Error(`Color inválido: ${hex}`);
+  }
+  return [
+    parseInt(hex.slice(1, 3), 16),
+    parseInt(hex.slice(3, 5), 16),
+    parseInt(hex.slice(5, 7), 16),
+  ];
+}
+
+export function normalizeConfig(
+  input: Partial<StudioConfig> | Record<string, unknown>
+): StudioConfig {
+  const raw = input as Record<string, unknown>;
+  const out: StudioConfig = { ...DEFAULT_CONFIG };
+
+  for (const key of Object.keys(RANGES) as NumericConfigKey[]) {
+    const [lo, hi] = RANGES[key];
+    const incoming = raw[key] !== undefined ? Number(raw[key]) : out[key];
+    if (!Number.isFinite(incoming) || incoming < lo || incoming > hi) {
+      throw new Error(`${key}: rango permitido ${lo}–${hi}`);
+    }
+    if (INT_KEYS.has(key)) {
+      if (!Number.isInteger(incoming)) {
+        throw new Error(`${key}: debe ser un número entero`);
+      }
+      out[key] = incoming;
+    } else {
+      out[key] = incoming;
+    }
+  }
+
+  if (out.width % 2 !== 0 || out.height % 2 !== 0 || out.width * out.height > 3840 * 2160) {
+    throw new Error('Resolución par obligatoria; máximo 8,294,400 píxeles (4K).');
+  }
+
+  if (out.fill_min > out.fill_max) {
+    throw new Error('El relleno mínimo no puede superar al máximo.');
+  }
+
+  for (const ck of COLOR_KEYS) {
+    const val = String(raw[ck] ?? out[ck]);
+    if (!HEX_COLOR_RE.test(val)) {
+      throw new Error(`${ck}: color hexadecimal inválido.`);
+    }
+    out[ck] = val.toLowerCase();
+  }
+
+  const src = (raw.source ?? out.source) as SourceMode;
+  if (!VALID_SOURCES.includes(src)) {
+    throw new Error('source: valor inválido.');
+  }
+  out.source = src;
+
+  const bg = (raw.background ?? out.background) as BackgroundMode;
+  if (!VALID_BACKGROUNDS.includes(bg)) {
+    throw new Error('background: valor inválido.');
+  }
+  out.background = bg;
+
+  const fnt = (raw.font ?? out.font) as BuiltinFont;
+  if (!VALID_FONTS.includes(fnt)) {
+    throw new Error('font: valor inválido.');
+  }
+  out.font = fnt;
+
+  out.text = String(raw.text ?? out.text);
+  const lineCount = out.text.split('\n').length;
+  if (out.text.length > 160 || lineCount > 6) {
+    throw new Error('Máximo 160 caracteres y 6 líneas de texto.');
+  }
+  if (out.source === 'text' && !out.text.trim()) {
+    throw new Error('Escribe al menos un carácter de texto.');
+  }
+
+  out.logo_remove_bg = raw.logo_remove_bg !== undefined ? raw.logo_remove_bg === true : out.logo_remove_bg;
+  out.logo_tint = raw.logo_tint !== undefined ? raw.logo_tint === true : out.logo_tint;
+  out.useCustomFont = raw.useCustomFont !== undefined ? raw.useCustomFont === true : out.useCustomFont;
+  out.customFontLabel = String(raw.customFontLabel ?? out.customFontLabel).slice(0, 48);
+
+  const tc = (raw.text_case ?? out.text_case) as TextCase;
+  if (!VALID_TEXT_CASES.includes(tc)) {
+    throw new Error('text_case: valor inválido.');
+  }
+  out.text_case = tc;
+
+  const ta = (raw.text_align ?? out.text_align) as TextAlign;
+  if (!VALID_TEXT_ALIGNS.includes(ta)) {
+    throw new Error('text_align: valor inválido.');
+  }
+  out.text_align = ta;
+
+  const shape = String(raw.typo_shape ?? out.typo_shape);
+  if (!VALID_TYPO_SHAPES.has(shape)) {
+    throw new Error('typo_shape: figura tipográfica inválida.');
+  }
+  out.typo_shape = shape as TypoShape;
+
+  const fillMode = (raw.typo_fill_mode ?? out.typo_fill_mode) as TypoFillMode;
+  if (!VALID_TYPO_FILL_MODES.includes(fillMode)) {
+    throw new Error('typo_fill_mode: modo inválido.');
+  }
+  out.typo_fill_mode = fillMode;
+
+  out.typo_outline = raw.typo_outline !== undefined ? raw.typo_outline === true : out.typo_outline;
+
+  const m3d = String(raw.mode_3d ?? out.mode_3d);
+  if (!VALID_MODES_3D.has(m3d)) {
+    throw new Error('mode_3d: objeto 3D inválido.');
+  }
+  out.mode_3d = m3d as Mode3D;
+
+  const mat3d = String(raw.material_3d ?? out.material_3d);
+  if (!VALID_MATERIALS_3D.has(mat3d)) {
+    throw new Error('material_3d: material 3D inválido.');
+  }
+  out.material_3d = mat3d as Material3D;
+
+  out.effects = raw.effects !== undefined ? normalizeEffectLayers(raw.effects) : [];
+
+  return out;
+}
+
+export function validateExportSettings(
+  cfg: StudioConfig,
+  format: ExportFormat
+): { ok: true; totalFrames: number } | { ok: false; error: string } {
+  if (format !== 'mp4' && format !== 'gif') {
+    return { ok: false, error: 'Formato inválido.' };
+  }
+  const pixels = cfg.width * cfg.height;
+  const totalFrames = cfg.duration * cfg.fps;
+  if (format === 'gif' && (pixels > 1280 * 720 || cfg.fps > 30)) {
+    return {
+      ok: false,
+      error: 'GIF admite máximo 921,600 píxeles (720p) y 30 FPS. Reduce resolución/FPS o elige MP4.',
+    };
+  }
+  if (pixels * totalFrames > 10_000_000_000) {
+    return {
+      ok: false,
+      error: 'Render demasiado grande; reduce duración, FPS o resolución.',
+    };
+  }
+  return { ok: true, totalFrames };
+}
+
+/**
+ * Exact periodic frame parameters for any normalized phase in [0, 1].
+ * Guarantees computeFrameState(cfg, 0) === computeFrameState(cfg, 1).
+ */
+export interface FrameMotionState {
+  phase: number;
+  fill: number;
+  edgeOpacity: number;
+  zoom: number;
+  angleDeg: number;
+  offsetX: number;
+  offsetY: number;
+  lightAngle: number;
+}
+
+export function computeFrameState(
+  cfg: StudioConfig,
+  rawPhase: number,
+  renderHeight: number
+): FrameMotionState {
+  // Normalize into [0, 1) with exact periodic boundary at 0 and 1
+  let p = ((rawPhase % 1) + 1) % 1;
+  if (Math.abs(p - 1) < 1e-12 || Math.abs(p) < 1e-12) {
+    p = 0;
+  }
+  const q = TAU * p * cfg.cycles;
+  const mix = (1 - Math.cos(TAU * p * cfg.fill_cycles)) / 2;
+  const fill = (cfg.fill_min + (cfg.fill_max - cfg.fill_min) * mix) / 100;
+  const edgeOpacity = 1 - 0.28 * fill;
+  const zoom = 1 + (cfg.pulse / 100) * Math.sin(q);
+  const angleDeg = cfg.tilt * Math.sin(q);
+  const offsetX = Math.sin(q) * cfg.drift * (renderHeight / 1800);
+  const offsetY = Math.cos(q) * cfg.drift * (renderHeight / 1080);
+  const lightAngle = TAU * p * cfg.light_speed;
+
+  return {
+    phase: p,
+    fill,
+    edgeOpacity,
+    zoom,
+    angleDeg,
+    offsetX,
+    offsetY,
+    lightAngle,
+  };
+}
+
+/** Deterministic PRNG (Mulberry32) so seeded noise & particles are identical across frames/exports. */
+export function createPrng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export interface ParticleSeed {
+  x0: number;
+  y0: number;
+  ph: number;
+  r: number;
+  op: number;
+}
+
+export function generateParticles(count: number, seed: number): ParticleSeed[] {
+  const rng = createPrng(seed);
+  const list: ParticleSeed[] = [];
+  for (let i = 0; i < count; i++) {
+    list.push({
+      x0: rng(),
+      y0: rng(),
+      ph: rng(),
+      r: rng(),
+      op: rng(),
+    });
+  }
+  return list;
+}
+
+export interface StudioPreset {
+  id: string;
+  name: string;
+  subtitle: string;
+  category: Exclude<PresetCategory, 'all'>;
+  swatches: [string, string, string];
+  patch: Partial<StudioConfig>;
+}
+
+function fx(
+  type: EffectType,
+  intensity: number,
+  speed = 1,
+  param = 50
+): EffectLayer {
+  return createEffectLayer(type, { intensity, speed, param, enabled: true });
+}
+
+export const STUDIO_PRESETS: StudioPreset[] = [
+  {
+    id: 'orange_pulse',
+    name: 'Orange Pulse',
+    subtitle: 'Tornasol + flotación + Outline to Solid',
+    category: 'classic',
+    swatches: ['#171013', '#a54e23', '#47606e'],
+    patch: {
+      font: 'bold',
+      color: '#f4e8d5',
+      outline_color: '#fff3db',
+      thickness: 3,
+      fill_min: 0,
+      fill_max: 94,
+      fill_cycles: 1,
+      drift: 12,
+      pulse: 1.5,
+      tilt: 0,
+      cycles: 1,
+      glow: 35,
+      depth: 0,
+      background: 'tornasol',
+      bg_a: '#171013',
+      bg_b: '#a54e23',
+      bg_c: '#47606e',
+      shimmer: 65,
+      light_speed: 1,
+      light: 30,
+      grain: 9,
+      particles: 12,
+      vignette: 48,
+      effects: [],
+    },
+  },
+  {
+    id: 'analog_rock',
+    name: 'Analog Rock',
+    subtitle: 'RGB Split + grano + Broken Text',
+    category: 'glitch',
+    swatches: ['#0d090c', '#c92a2a', '#2563eb'],
+    patch: {
+      font: 'condensed',
+      color: '#f7f2ea',
+      outline_color: '#ff6b6b',
+      thickness: 3,
+      fill_min: 35,
+      fill_max: 100,
+      fill_cycles: 2,
+      drift: 8,
+      pulse: 2.0,
+      tilt: 1.5,
+      cycles: 2,
+      glow: 25,
+      depth: 6,
+      background: 'gradient',
+      bg_a: '#0d090c',
+      bg_b: '#3b151a',
+      bg_c: '#182438',
+      shimmer: 35,
+      light_speed: 2,
+      light: 22,
+      grain: 24,
+      particles: 10,
+      vignette: 62,
+      effects: [fx('broken_text', 45, 2, 50), fx('rgb_split', 65, 2, 35)],
+    },
+  },
+  {
+    id: 'infinite_identity',
+    name: 'Infinite Identity',
+    subtitle: 'Text Repeat + Infinite Zoom',
+    category: 'pattern',
+    swatches: ['#0b0d12', '#2f3a4f', '#e59938'],
+    patch: {
+      font: 'bold',
+      color: '#f4efe6',
+      outline_color: '#e59938',
+      thickness: 2.5,
+      fill_min: 15,
+      fill_max: 95,
+      fill_cycles: 1,
+      drift: 4,
+      pulse: 0.5,
+      tilt: 0,
+      cycles: 1,
+      glow: 28,
+      depth: 0,
+      background: 'tornasol',
+      bg_a: '#0b0d12',
+      bg_b: '#263042',
+      bg_c: '#5e3c1e',
+      shimmer: 45,
+      light_speed: 1,
+      light: 25,
+      grain: 6,
+      particles: 14,
+      vignette: 55,
+      effects: [fx('infinite_zoom', 82, 1, 60)],
+    },
+  },
+  {
+    id: 'liquid_metal',
+    name: 'Liquid Metal',
+    subtitle: 'Liquid Morph + Liquid Chrome',
+    category: 'liquid',
+    swatches: ['#0b0d11', '#697585', '#e4ecf5'],
+    patch: {
+      font: 'bold',
+      color: '#e5edf7',
+      outline_color: '#ffffff',
+      thickness: 2,
+      fill_min: 80,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 10,
+      pulse: 1.8,
+      tilt: 1,
+      cycles: 1,
+      glow: 40,
+      depth: 4,
+      background: 'tornasol',
+      bg_a: '#090b0f',
+      bg_b: '#2c3340',
+      bg_c: '#5c6678',
+      shimmer: 55,
+      light_speed: 1,
+      light: 42,
+      grain: 4,
+      particles: 8,
+      vignette: 50,
+      effects: [fx('liquid_chrome', 90, 1, 65), fx('liquid_morph', 52, 1, 48)],
+    },
+  },
+  {
+    id: 'retro_television',
+    name: 'Retro Television',
+    subtitle: 'CRT + Scanlines + Analog Glitch',
+    category: 'glitch',
+    swatches: ['#081014', '#1e6b6e', '#d9a441'],
+    patch: {
+      font: 'mono',
+      color: '#dffcf5',
+      outline_color: '#6ef3d6',
+      thickness: 2,
+      fill_min: 70,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 4,
+      pulse: 0.6,
+      tilt: 0,
+      cycles: 1,
+      glow: 45,
+      depth: 0,
+      background: 'gradient',
+      bg_a: '#070e12',
+      bg_b: '#143942',
+      bg_c: '#264653',
+      shimmer: 25,
+      light_speed: 1,
+      light: 18,
+      grain: 20,
+      particles: 6,
+      vignette: 72,
+      effects: [
+        fx('analog_glitch', 48, 2, 55),
+        fx('rgb_split', 42, 2, 20),
+        fx('scanlines', 68, 1, 55),
+      ],
+    },
+  },
+  {
+    id: 'typographic_chaos',
+    name: 'Typographic Chaos',
+    subtitle: 'Text Stacking + Stretch + Echo',
+    category: 'kinetic',
+    swatches: ['#140d10', '#d9480f', '#f4e8d5'],
+    patch: {
+      font: 'condensed',
+      color: '#fff4e6',
+      outline_color: '#ff922b',
+      thickness: 3,
+      fill_min: 20,
+      fill_max: 100,
+      fill_cycles: 2,
+      drift: 16,
+      pulse: 2.2,
+      tilt: -2,
+      cycles: 2,
+      glow: 30,
+      depth: 0,
+      background: 'tornasol',
+      bg_a: '#120b0e',
+      bg_b: '#6e2310',
+      bg_c: '#2b1e36',
+      shimmer: 60,
+      light_speed: 2,
+      light: 28,
+      grain: 8,
+      particles: 12,
+      vignette: 50,
+      effects: [
+        fx('text_stacking', 78, 1, 55),
+        fx('text_stretch', 50, 2, 35),
+        fx('text_echo', 62, 2, 50),
+      ],
+    },
+  },
+  {
+    id: 'neon_nights',
+    name: 'Neon Nights',
+    subtitle: 'Neon Glow + Text Orbit',
+    category: 'liquid',
+    swatches: ['#070918', '#2563eb', '#06b6d4'],
+    patch: {
+      font: 'bold',
+      color: '#e0f7ff',
+      outline_color: '#38bdf8',
+      thickness: 3.5,
+      fill_min: 10,
+      fill_max: 85,
+      fill_cycles: 2,
+      drift: 10,
+      pulse: 2.0,
+      tilt: 0,
+      cycles: 1,
+      glow: 70,
+      depth: 0,
+      background: 'tornasol',
+      bg_a: '#070918',
+      bg_b: '#1d4ed8',
+      bg_c: '#0891b2',
+      shimmer: 75,
+      light_speed: 2,
+      light: 35,
+      grain: 5,
+      particles: 28,
+      vignette: 45,
+      effects: [fx('neon_glow', 85, 1, 60), fx('text_orbit', 72, 1, 50)],
+    },
+  },
+  {
+    id: 'broken_reality',
+    name: 'Broken Reality',
+    subtitle: 'Text Explosion + Broken Text + RGB',
+    category: 'glitch',
+    swatches: ['#100b14', '#9d174d', '#f59e0b'],
+    patch: {
+      font: 'bold',
+      color: '#fdf2f8',
+      outline_color: '#f472b6',
+      thickness: 3,
+      fill_min: 50,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 6,
+      pulse: 1.5,
+      tilt: 2,
+      cycles: 1,
+      glow: 36,
+      depth: 4,
+      background: 'tornasol',
+      bg_a: '#100b14',
+      bg_b: '#6b143b',
+      bg_c: '#4a2c16',
+      shimmer: 60,
+      light_speed: 2,
+      light: 30,
+      grain: 12,
+      particles: 20,
+      vignette: 52,
+      effects: [
+        fx('text_explosion', 74, 1, 55),
+        fx('broken_text', 42, 2, 40),
+        fx('rgb_split', 48, 2, 40),
+      ],
+    },
+  },
+  {
+    id: 'geometric_identity',
+    name: 'Geometric Identity',
+    subtitle: 'Double Outline + Metallic Sweep + Grid',
+    category: 'pattern',
+    swatches: ['#0c0e12', '#334155', '#f1f5f9'],
+    patch: {
+      font: 'condensed',
+      color: '#f1f5f9',
+      outline_color: '#cbd5e1',
+      thickness: 2.5,
+      fill_min: 20,
+      fill_max: 95,
+      fill_cycles: 1,
+      drift: 8,
+      pulse: 1.0,
+      tilt: 0,
+      cycles: 1,
+      glow: 20,
+      depth: 8,
+      background: 'gradient',
+      bg_a: '#0c0e12',
+      bg_b: '#222b38',
+      bg_c: '#3d4c63',
+      shimmer: 30,
+      light_speed: 1,
+      light: 26,
+      grain: 4,
+      particles: 6,
+      vignette: 54,
+      effects: [
+        fx('double_outline', 80, 1, 55),
+        fx('metallic_sweep', 85, 1, 40),
+        fx('grid_repeat', 55, 1, 40),
+      ],
+    },
+  },
+  {
+    id: 'musical_calligram',
+    name: 'Musical Calligram',
+    subtitle: 'Silueta Guitarra + caligrama + Tornasol',
+    category: 'classic',
+    swatches: ['#14100d', '#b45309', '#3f6270'],
+    patch: {
+      font: 'brutalist',
+      color: '#f7e7ce',
+      outline_color: '#fbbf24',
+      thickness: 2,
+      fill_min: 70,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 8,
+      pulse: 1.5,
+      tilt: 1.5,
+      cycles: 1,
+      glow: 34,
+      depth: 0,
+      background: 'tornasol',
+      bg_a: '#14100d',
+      bg_b: '#8c4416',
+      bg_c: '#31505e',
+      shimmer: 70,
+      light_speed: 1,
+      light: 32,
+      grain: 10,
+      particles: 22,
+      vignette: 48,
+      typo_shape: 'guitar',
+      typo_fill_mode: 'fill',
+      typo_density: 62,
+      typo_outline: true,
+      effects: [fx('metallic_sweep', 65, 1, 40)],
+    },
+  },
+  {
+    id: 'optical_illusion',
+    name: 'Optical Illusion',
+    subtitle: 'Moiré + Radial Repeat',
+    category: 'pattern',
+    swatches: ['#090a0c', '#3f4452', '#ffffff'],
+    patch: {
+      font: 'bold',
+      color: '#ffffff',
+      outline_color: '#e2e8f0',
+      thickness: 2,
+      fill_min: 70,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 0,
+      pulse: 1.2,
+      tilt: 0,
+      cycles: 1,
+      glow: 15,
+      depth: 0,
+      background: 'solid',
+      bg_a: '#090a0c',
+      bg_b: '#1f232b',
+      bg_c: '#3b4252',
+      shimmer: 10,
+      light_speed: 1,
+      light: 12,
+      grain: 3,
+      particles: 0,
+      vignette: 58,
+      effects: [fx('radial_repeat', 78, 1, 60), fx('moire', 62, 1, 60)],
+    },
+  },
+  {
+    id: 'editorial_motion',
+    name: 'Editorial Motion',
+    subtitle: 'Marquee + Striped Text + Serif',
+    category: 'kinetic',
+    swatches: ['#12110f', '#785a3a', '#f2e4ce'],
+    patch: {
+      font: 'serif',
+      color: '#f5e9d6',
+      outline_color: '#e2c598',
+      thickness: 2,
+      fill_min: 75,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 4,
+      pulse: 0.6,
+      tilt: 0,
+      cycles: 1,
+      glow: 18,
+      depth: 0,
+      background: 'gradient',
+      bg_a: '#12110f',
+      bg_b: '#3b2d1f',
+      bg_c: '#5e4730',
+      shimmer: 30,
+      light_speed: 1,
+      light: 20,
+      grain: 14,
+      particles: 6,
+      vignette: 56,
+      effects: [fx('striped_text', 70, 1, 45), fx('text_marquee', 82, 1, 50)],
+    },
+  },
+  {
+    id: 'psychedelic_flow',
+    name: 'Psychedelic Flow',
+    subtitle: 'Kaleidoscope + Holographic + Ripple',
+    category: 'liquid',
+    swatches: ['#0f071f', '#9333ea', '#06b6d4'],
+    patch: {
+      font: 'bold',
+      color: '#ffffff',
+      outline_color: '#f0abfc',
+      thickness: 3,
+      fill_min: 45,
+      fill_max: 100,
+      fill_cycles: 2,
+      drift: 14,
+      pulse: 2.5,
+      tilt: 3,
+      cycles: 1,
+      glow: 48,
+      depth: 0,
+      background: 'tornasol',
+      bg_a: '#0f071f',
+      bg_b: '#6d28d9',
+      bg_c: '#0891b2',
+      shimmer: 95,
+      light_speed: 2,
+      light: 45,
+      grain: 4,
+      particles: 26,
+      vignette: 40,
+      effects: [
+        fx('holographic', 88, 2, 70),
+        fx('water_ripple', 45, 1, 55),
+        fx('kaleidoscope', 82, 1, 50),
+      ],
+    },
+  },
+  {
+    id: 'digital_acceleration',
+    name: 'Digital Acceleration',
+    subtitle: 'Speed Ramp + Motion Blur + Tunnel',
+    category: 'kinetic',
+    swatches: ['#090d16', '#0284c7', '#e0f2fe'],
+    patch: {
+      font: 'condensed',
+      color: '#e0f2fe',
+      outline_color: '#38bdf8',
+      thickness: 3,
+      fill_min: 10,
+      fill_max: 95,
+      fill_cycles: 2,
+      drift: 12,
+      pulse: 3.0,
+      tilt: 0,
+      cycles: 2,
+      glow: 42,
+      depth: 0,
+      background: 'tornasol',
+      bg_a: '#090d16',
+      bg_b: '#0c4a6e',
+      bg_c: '#1e3a5f',
+      shimmer: 55,
+      light_speed: 2,
+      light: 36,
+      grain: 5,
+      particles: 18,
+      vignette: 52,
+      effects: [
+        fx('speed_ramp', 82, 1, 55),
+        fx('text_tunnel', 80, 1, 65),
+        fx('motion_blur', 60, 1, 25),
+      ],
+    },
+  },
+  {
+    id: 'dot_universe',
+    name: 'Dot Universe',
+    subtitle: 'Halftone + Text Orbit + Partículas',
+    category: 'classic',
+    swatches: ['#0b0c10', '#d97706', '#fef3c7'],
+    patch: {
+      font: 'bold',
+      color: '#fef3c7',
+      outline_color: '#f59e0b',
+      thickness: 2,
+      fill_min: 65,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 10,
+      pulse: 1.5,
+      tilt: 0,
+      cycles: 1,
+      glow: 30,
+      depth: 0,
+      background: 'tornasol',
+      bg_a: '#0b0c10',
+      bg_b: '#78350f',
+      bg_c: '#1e293b',
+      shimmer: 50,
+      light_speed: 1,
+      light: 26,
+      grain: 8,
+      particles: 46,
+      vignette: 54,
+      effects: [fx('halftone', 85, 1, 45), fx('text_orbit', 68, 1, 60)],
+    },
+  },
+  {
+    id: 'chrome_sphere',
+    name: 'Chrome Sphere',
+    subtitle: 'Esfera 3D cromada + anillos orbitales',
+    category: '3d',
+    swatches: ['#090c14', '#4b6584', '#f5d0a9'],
+    patch: {
+      font: 'bold',
+      color: '#f8fafc',
+      outline_color: '#fbbf24',
+      thickness: 3,
+      fill_min: 75,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 10,
+      pulse: 1.4,
+      tilt: 0,
+      cycles: 1,
+      glow: 36,
+      depth: 0,
+      background: 'tornasol',
+      bg_a: '#090c14',
+      bg_b: '#2b4263',
+      bg_c: '#7a4924',
+      shimmer: 68,
+      light_speed: 1,
+      light: 35,
+      grain: 6,
+      particles: 18,
+      vignette: 50,
+      mode_3d: 'sphere',
+      material_3d: 'chrome',
+      spin_3d: 1,
+      tilt_3d: 18,
+      repeat_3d: 3,
+      scale_3d: 105,
+      effects: [fx('metallic_sweep', 70, 1, 45)],
+    },
+  },
+  {
+    id: 'stage_cube_3d',
+    name: 'Stage Cube 3D',
+    subtitle: 'Cubo escénico LED neón + RGB Split',
+    category: '3d',
+    swatches: ['#080a16', '#2563eb', '#38bdf8'],
+    patch: {
+      font: 'brutalist',
+      color: '#e0f7ff',
+      outline_color: '#38bdf8',
+      thickness: 3,
+      fill_min: 65,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 12,
+      pulse: 1.6,
+      tilt: 0,
+      cycles: 1,
+      glow: 58,
+      depth: 0,
+      background: 'tornasol',
+      bg_a: '#080a16',
+      bg_b: '#1d4ed8',
+      bg_c: '#0e7490',
+      shimmer: 60,
+      light_speed: 1,
+      light: 30,
+      grain: 7,
+      particles: 22,
+      vignette: 52,
+      mode_3d: 'cube',
+      material_3d: 'neon',
+      spin_3d: 1,
+      tilt_3d: 22,
+      repeat_3d: 2,
+      scale_3d: 104,
+      effects: [fx('neon_glow', 72, 1, 55), fx('rgb_split', 34, 1, 22)],
+    },
+  },
+  {
+    id: 'ribbon_orbit_3d',
+    name: 'Ribbon Orbit 3D',
+    subtitle: 'Cinta 3D holográfica envolvente',
+    category: '3d',
+    swatches: ['#10091c', '#9333ea', '#f59e0b'],
+    patch: {
+      font: 'wide',
+      color: '#fff7ed',
+      outline_color: '#f59e0b',
+      thickness: 2.5,
+      fill_min: 80,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 10,
+      pulse: 1.2,
+      tilt: 0,
+      cycles: 1,
+      glow: 44,
+      depth: 0,
+      background: 'tornasol',
+      bg_a: '#10091c',
+      bg_b: '#6d28d9',
+      bg_c: '#9a3412',
+      shimmer: 78,
+      light_speed: 2,
+      light: 34,
+      grain: 6,
+      particles: 20,
+      vignette: 48,
+      mode_3d: 'ribbon',
+      material_3d: 'glass',
+      spin_3d: 1,
+      tilt_3d: 16,
+      repeat_3d: 3,
+      scale_3d: 106,
+      effects: [fx('holographic', 78, 1, 60)],
+    },
+  },
+];
+
+export interface ResolutionOption {
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+}
+
+export const RESOLUTION_PRESETS: ResolutionOption[] = [
+  { id: '1080p', label: 'Full HD 16:9 (1920×1080)', width: 1920, height: 1080 },
+  { id: '720p', label: 'HD 16:9 (1280×720)', width: 1280, height: 720 },
+  { id: '4k', label: '4K UHD (3840×2160)', width: 3840, height: 2160 },
+  { id: 'square', label: 'Cuadrado 1:1 (1080×1080)', width: 1080, height: 1080 },
+  { id: 'vertical', label: 'Vertical 9:16 (1080×1920)', width: 1080, height: 1920 },
+  { id: 'gif_fast', label: 'Compacto GIF (640×360)', width: 640, height: 360 },
+];
+
+export interface PortableProject {
+  schema: 1;
+  name: string;
+  config: StudioConfig;
+  assets: {
+    logoDataUrl?: string;
+    logoName?: string;
+    fontDataUrl?: string;
+    fontName?: string;
+  };
+}
+
+export function serializeProject(project: PortableProject): string {
+  return JSON.stringify(project, null, 2);
+}
+
+export function parseProjectJson(text: string): PortableProject {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error('El archivo no contiene JSON válido.');
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Estructura de proyecto inválida.');
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.schema !== 1) {
+    throw new Error('Versión de esquema de proyecto no soportada (se espera schema: 1).');
+  }
+  if (!obj.config || typeof obj.config !== 'object') {
+    throw new Error('El proyecto no incluye configuración.');
+  }
+  const normalized = normalizeConfig(obj.config as Record<string, unknown>);
+  const rawAssets = (obj.assets && typeof obj.assets === 'object' ? obj.assets : {}) as Record<string, unknown>;
+
+  const assets: PortableProject['assets'] = {};
+  if (typeof rawAssets.logoDataUrl === 'string' && rawAssets.logoDataUrl.startsWith('data:image/')) {
+    assets.logoDataUrl = rawAssets.logoDataUrl;
+    assets.logoName = typeof rawAssets.logoName === 'string' ? rawAssets.logoName.slice(0, 80) : 'logo.png';
+  }
+  if (typeof rawAssets.fontDataUrl === 'string' && rawAssets.fontDataUrl.startsWith('data:')) {
+    assets.fontDataUrl = rawAssets.fontDataUrl;
+    assets.fontName = typeof rawAssets.fontName === 'string' ? rawAssets.fontName.slice(0, 80) : 'custom.ttf';
+  }
+
+  return {
+    schema: 1,
+    name: typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 60) : 'Proyecto importado',
+    config: normalized,
+    assets,
+  };
+}
+
+export function fontStackForBuiltin(font: BuiltinFont): string {
+  switch (font) {
+    case 'condensed':
+      return '"Oswald", "Arial Narrow", sans-serif';
+    case 'serif':
+      return '"Playfair Display", Georgia, serif';
+    case 'mono':
+      return '"JetBrains Mono", "Courier New", monospace';
+    case 'wide':
+      return '"Syne", "Outfit", sans-serif';
+    case 'retro':
+      return '"Bungee", "Archivo Black", sans-serif';
+    case 'brutalist':
+      return '"Anton", "Oswald", sans-serif';
+    case 'cyber':
+      return '"Orbitron", "JetBrains Mono", sans-serif';
+    case 'script':
+      return '"Pacifico", Georgia, cursive';
+    case 'pixel':
+      return '"Press Start 2P", "JetBrains Mono", monospace';
+    case 'bold':
+    default:
+      return '"Archivo Black", "Outfit", Arial, sans-serif';
+  }
+}
