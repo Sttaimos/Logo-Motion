@@ -26,16 +26,257 @@ export interface ExportProgress {
   totalFrames: number;
 }
 
-function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
+type FrameUploadFormat = 'jpg' | 'png';
+
+function canvasToFrameBlob(
+  canvas: HTMLCanvasElement,
+  frameFormat: FrameUploadFormat
+): Promise<Blob> {
   return new Promise((resolve, reject) => {
-    canvas.toBlob((blob) => {
-      if (!blob) {
-        reject(new Error('No se pudo codificar el fotograma en PNG.'));
-        return;
-      }
-      resolve(blob);
-    }, 'image/png');
+    const mime = frameFormat === 'jpg' ? 'image/jpeg' : 'image/png';
+    const quality = frameFormat === 'jpg' ? 0.95 : undefined;
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) {
+          reject(new Error('No se pudo codificar el fotograma.'));
+          return;
+        }
+        resolve(blob);
+      },
+      mime,
+      quality
+    );
   });
+}
+
+function waitMs(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('Cancelado', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Cancelado', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+class ServerTransportError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ServerTransportError';
+    this.status = status;
+  }
+}
+
+async function uploadFrameWithRetry(
+  id: string,
+  index: number,
+  payload: ArrayBuffer,
+  signal: AbortSignal
+): Promise<void> {
+  const maxAttempts = 3;
+  let lastStatus = 0;
+  let lastMessage = '';
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (signal.aborted) {
+      throw new DOMException('Cancelado', 'AbortError');
+    }
+
+    try {
+      const res = await fetch(`/api/export/${id}/frame/${index}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: payload,
+        signal,
+      });
+
+      if (res.ok) return;
+
+      lastStatus = res.status;
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      lastMessage = errBody.error || '';
+
+      // Do not retry user cancellation or explicit client validation errors (except 429)
+      if (res.status === 409) {
+        throw new DOMException('Cancelado', 'AbortError');
+      }
+      const isRetryable =
+        res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
+
+      if (!isRetryable || attempt === maxAttempts) {
+        const fallback = `Error enviando fotograma ${index + 1} al codificador (HTTP ${res.status}).`;
+        const isTransport =
+          res.status === 404 ||
+          res.status === 413 ||
+          res.status === 502 ||
+          res.status === 503 ||
+          res.status === 504;
+        if (isTransport) {
+          throw new ServerTransportError(lastMessage || fallback, res.status);
+        }
+        throw new Error(lastMessage || fallback);
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      if (err instanceof ServerTransportError) throw err;
+      if (err instanceof Error && lastStatus > 0 && lastStatus < 500 && lastStatus !== 429) {
+        throw err;
+      }
+      if (attempt === maxAttempts) {
+        throw new ServerTransportError(
+          lastMessage ||
+            `Error de red enviando fotograma ${index + 1} al codificador.`,
+          lastStatus || 0
+        );
+      }
+    }
+
+    await waitMs(attempt * 300, signal);
+  }
+}
+
+const DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB keeps every response well below Cloud Run's 32 MiB cap
+
+async function downloadExportInChunks(
+  id: string,
+  totalBytes: number,
+  mime: string,
+  signal: AbortSignal
+): Promise<Blob> {
+  if (totalBytes <= DOWNLOAD_CHUNK_BYTES) {
+    const res = await fetch(`/api/export/${id}/file?inline=1`, { signal });
+    if (!res.ok) {
+      throw new ServerTransportError(
+        `Error descargando archivo codificado (HTTP ${res.status}).`,
+        res.status
+      );
+    }
+    const raw = await res.blob();
+    if (!raw || raw.size === 0) {
+      throw new Error('El archivo generado está vacío.');
+    }
+    return raw.type ? raw : new Blob([raw], { type: mime });
+  }
+
+  const parts: ArrayBuffer[] = [];
+  for (let start = 0; start < totalBytes; start += DOWNLOAD_CHUNK_BYTES) {
+    const end = Math.min(totalBytes - 1, start + DOWNLOAD_CHUNK_BYTES - 1);
+    let chunkBuf: ArrayBuffer | null = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      if (signal.aborted) throw new DOMException('Cancelado', 'AbortError');
+      try {
+        const res = await fetch(`/api/export/${id}/file?inline=1`, {
+          headers: { Range: `bytes=${start}-${end}` },
+          signal,
+        });
+        if (res.status === 206 || res.status === 200) {
+          chunkBuf = await res.arrayBuffer();
+          if (res.status === 200) {
+            return new Blob([chunkBuf], { type: mime });
+          }
+          break;
+        }
+        if (attempt === 3) {
+          throw new ServerTransportError(
+            `Error descargando bloque del archivo (HTTP ${res.status}).`,
+            res.status
+          );
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        if (err instanceof ServerTransportError) throw err;
+        if (attempt === 3) {
+          throw new ServerTransportError('Error de red descargando el archivo codificado.', 0);
+        }
+      }
+      await waitMs(attempt * 300, signal);
+    }
+    if (chunkBuf) parts.push(chunkBuf);
+  }
+  return new Blob(parts, { type: mime });
+}
+
+async function pollEncodingUntilDone(
+  id: string,
+  totalFrames: number,
+  signal: AbortSignal,
+  onProgress: (p: ExportProgress) => void
+): Promise<number> {
+  let consecutiveTransportFailures = 0;
+  const maxWaitMs = 5 * 60 * 1000;
+  const startedAt = Date.now();
+
+  while (Date.now() - startedAt < maxWaitMs) {
+    if (signal.aborted) throw new DOMException('Cancelado', 'AbortError');
+    await waitMs(400, signal);
+
+    let res: Response;
+    try {
+      res = await fetch(`/api/export/${id}/status`, { signal });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      consecutiveTransportFailures += 1;
+      if (consecutiveTransportFailures >= 4) {
+        throw new ServerTransportError('Se perdió la conexión con el codificador.', 0);
+      }
+      continue;
+    }
+
+    if (!res.ok) {
+      if (res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504) {
+        consecutiveTransportFailures += 1;
+        if (res.status === 404 || consecutiveTransportFailures >= 4) {
+          throw new ServerTransportError(
+            `Error consultando el codificador (HTTP ${res.status}).`,
+            res.status
+          );
+        }
+        continue;
+      }
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || `Error al codificar el archivo final (HTTP ${res.status}).`);
+    }
+
+    consecutiveTransportFailures = 0;
+    const data = (await res.json().catch(() => null)) as {
+      status?: string;
+      bytes?: number;
+      progress?: number;
+      error?: string | null;
+    } | null;
+
+    if (!data || !data.status) {
+      throw new ServerTransportError('Respuesta inválida del codificador.', 502);
+    }
+
+    if (data.status === 'cancelled') {
+      throw new DOMException('Cancelado', 'AbortError');
+    }
+    if (data.status === 'error') {
+      throw new Error(data.error || 'Error al codificar el archivo final.');
+    }
+    if (data.status === 'done') {
+      return Number(data.bytes || 0);
+    }
+
+    onProgress({
+      stage: 'encoding',
+      percent: Math.min(97, Math.max(82, Math.round(data.progress ?? 88))),
+      frame: totalFrames,
+      totalFrames,
+    });
+  }
+
+  throw new ServerTransportError('Tiempo de espera agotado al codificar el archivo.', 504);
 }
 
 export async function runStudioExport(params: {
@@ -44,6 +285,9 @@ export async function runStudioExport(params: {
   projectName: string;
   logoImage: HTMLImageElement | null;
   customFontFamily: string | null;
+  bgImage?: HTMLImageElement | null;
+  textMaskImage?: HTMLImageElement | null;
+  imageAssets?: Record<string, HTMLImageElement>;
   audioTrack?: AnalyzedAudioTrack | null;
   audioFile?: File | null;
   signal: AbortSignal;
@@ -55,6 +299,9 @@ export async function runStudioExport(params: {
     projectName,
     logoImage,
     customFontFamily,
+    bgImage,
+    textMaskImage,
+    imageAssets,
     audioTrack,
     audioFile,
     signal,
@@ -77,6 +324,9 @@ export async function runStudioExport(params: {
     return runBrowserExport(params);
   }
 
+  // Use high-quality JPEG (q=0.95) for opaque frames (MP4 & GIF): ~10x smaller & faster upload/decode
+  const frameFormat: FrameUploadFormat = 'jpg';
+
   let startRes: Response;
   try {
     startRes = await fetch('/api/export/start', {
@@ -89,6 +339,7 @@ export async function runStudioExport(params: {
         totalFrames,
         format,
         quality: cfg.export_quality,
+        frameFormat,
       }),
       signal,
     });
@@ -118,13 +369,19 @@ export async function runStudioExport(params: {
     return runBrowserExport(params);
   }
 
+  let remoteCompleted = false;
+  let remoteCancelled = false;
   const cancelRemote = () => {
+    if (remoteCompleted || remoteCancelled) return;
+    remoteCancelled = true;
     void fetch(`/api/export/${id}/cancel`, { method: 'POST' }).catch(() => undefined);
   };
   signal.addEventListener('abort', cancelRemote, { once: true });
 
   let renderer: MotionRenderer | null = null;
   let ssCanvas: HTMLCanvasElement | null = null;
+  let transportFallbackError: ServerTransportError | null = null;
+
   try {
     const offscreen = document.createElement('canvas');
     offscreen.width = cfg.width;
@@ -147,6 +404,9 @@ export async function runStudioExport(params: {
     renderer = new MotionRenderer(cfg, ss.renderW, ss.renderH, {
       logoImage,
       customFontFamily,
+      bgImage: bgImage ?? null,
+      textMaskImage: textMaskImage ?? null,
+      imageAssets: imageAssets ?? {},
       audioTrack: audioTrack ?? null,
     });
 
@@ -159,6 +419,7 @@ export async function runStudioExport(params: {
       audioFile.size <= 25 * 1024 * 1024
     ) {
       const ext = (audioFile.name.split('.').pop() || 'mp3').toLowerCase().replace(/[^a-z0-9]/g, '');
+      const audioBuffer = await audioFile.arrayBuffer();
       const audioRes = await fetch(
         `/api/export/${id}/audio?ext=${encodeURIComponent(ext)}&offset=${encodeURIComponent(
           cfg.audio_offset.toFixed(2)
@@ -166,7 +427,7 @@ export async function runStudioExport(params: {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/octet-stream' },
-          body: audioFile,
+          body: audioBuffer,
           signal,
         }
       );
@@ -189,17 +450,9 @@ export async function runStudioExport(params: {
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(ssCanvas, 0, 0, ss.renderW, ss.renderH, 0, 0, cfg.width, cfg.height);
       }
-      const blob = await canvasToPngBlob(offscreen);
-      const frameRes = await fetch(`/api/export/${id}/frame/${i}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: blob,
-        signal,
-      });
-      if (!frameRes.ok) {
-        const errBody = (await frameRes.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errBody.error || 'Error enviando fotograma al codificador.');
-      }
+      const blob = await canvasToFrameBlob(offscreen, frameFormat);
+      const payload = await blob.arrayBuffer();
+      await uploadFrameWithRetry(id, i, payload, signal);
 
       const pct = Math.min(renderWeight, Math.round(((i + 1) / totalFrames) * renderWeight));
       onProgress({
@@ -232,7 +485,7 @@ export async function runStudioExport(params: {
     const fileName = `${safeName}.${format}`;
 
     const finishRes = await fetch(
-      `/api/export/${id}/finish?binary=1&name=${encodeURIComponent(safeName)}`,
+      `/api/export/${id}/finish?async=1&name=${encodeURIComponent(safeName)}`,
       {
         method: 'POST',
         signal,
@@ -240,15 +493,32 @@ export async function runStudioExport(params: {
     );
     if (!finishRes.ok) {
       const errBody = (await finishRes.json().catch(() => ({}))) as { error?: string };
-      throw new Error(errBody.error || 'Error al codificar el archivo final.');
+      const isTransport =
+        finishRes.status === 404 ||
+        finishRes.status === 413 ||
+        finishRes.status === 502 ||
+        finishRes.status === 503 ||
+        finishRes.status === 504;
+      const msg =
+        errBody.error || `Error al codificar el archivo final (HTTP ${finishRes.status}).`;
+      if (isTransport) {
+        throw new ServerTransportError(msg, finishRes.status);
+      }
+      throw new Error(msg);
+    }
+
+    const encodedBytes = await pollEncodingUntilDone(id, totalFrames, signal, onProgress);
+    if (encodedBytes <= 0) {
+      throw new Error('El archivo generado está vacío.');
     }
 
     const mime = format === 'mp4' ? 'video/mp4' : 'image/gif';
-    const rawBlob = await finishRes.blob();
-    if (!rawBlob || rawBlob.size === 0) {
+    const blob = await downloadExportInChunks(id, encodedBytes, mime, signal);
+    if (!blob || blob.size === 0) {
       throw new Error('El archivo generado está vacío.');
     }
-    const blob = rawBlob.type ? rawBlob : new Blob([rawBlob], { type: mime });
+    remoteCompleted = true;
+    void fetch(`/api/export/${id}/cleanup`, { method: 'POST' }).catch(() => undefined);
     const downloadUrl = URL.createObjectURL(blob);
 
     onProgress({
@@ -267,6 +537,13 @@ export async function runStudioExport(params: {
       blob,
       isLocalBlob: true,
     };
+  } catch (err) {
+    cancelRemote();
+    if (err instanceof ServerTransportError && !signal.aborted) {
+      transportFallbackError = err;
+    } else {
+      throw err;
+    }
   } finally {
     renderer?.dispose();
     if (ssCanvas) {
@@ -275,6 +552,17 @@ export async function runStudioExport(params: {
     }
     signal.removeEventListener('abort', cancelRemote);
   }
+
+  // Fallback to browser-native encoder when server transport fails (e.g. proxy limit or instance switch)
+  if (transportFallbackError) {
+    try {
+      return await runBrowserExport(params);
+    } catch {
+      throw transportFallbackError;
+    }
+  }
+
+  throw new Error('No se pudo completar la exportación.');
 }
 
 export async function triggerExportDownload(result: ExportResult): Promise<void> {

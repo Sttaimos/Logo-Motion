@@ -21,6 +21,47 @@ function makeCanvas(w: number, h: number): HTMLCanvasElement {
   return c;
 }
 
+let cachedPaperTile: HTMLCanvasElement | null = null;
+function getArchivalPaperTile(): HTMLCanvasElement {
+  if (cachedPaperTile) return cachedPaperTile;
+  const size = 256;
+  const c = makeCanvas(size, size);
+  const ctx = c.getContext('2d')!;
+  const img = ctx.createImageData(size, size);
+  const d = img.data;
+  const rng = createPrng(9071);
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const i = (y * size + x) * 4;
+      const fine = (rng() - 0.5) * 46;
+      const weave = Math.sin((x / size) * TAU * 6) * 6 + Math.cos((y / size) * TAU * 5) * 5;
+      const v = Math.max(0, Math.min(255, Math.round(128 + fine + weave)));
+      d[i] = Math.min(255, v + 5);
+      d[i + 1] = v;
+      d[i + 2] = Math.max(0, v - 7);
+      d[i + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+
+  // Subtle organic cotton paper fibers baked once
+  ctx.strokeStyle = 'rgba(255, 248, 234, 0.14)';
+  ctx.lineWidth = 0.7;
+  for (let f = 0; f < 90; f++) {
+    const x = rng() * size;
+    const y = rng() * size;
+    const len = 4 + rng() * 14;
+    const ang = rng() * TAU;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len);
+    ctx.stroke();
+  }
+  cachedPaperTile = c;
+  return c;
+}
+
 export function createScratchBuffers(
   stageW: number,
   stageH: number,
@@ -259,6 +300,77 @@ export function applyIdentityStyleEffects(
           ctx.drawImage(auxCanvas, 0, 0);
           ctx.restore();
         }
+        break;
+      }
+
+      case 'metallic_foil': {
+        // Luxury hot-stamped gold -> champagne -> platinum foil sweep
+        const mixSilver = pNorm;
+        const lerp = (a: number, b: number, t: number) => Math.round(a + (b - a) * t);
+        const rgb = (r1: number, g1: number, b1: number, r2: number, g2: number, b2: number) =>
+          `rgb(${lerp(r1, r2, mixSilver)},${lerp(g1, g2, mixSilver)},${lerp(b1, b2, mixSilver)})`;
+
+        const darkMetal = rgb(98, 69, 28, 72, 80, 94);
+        const midMetal = rgb(214, 173, 98, 186, 196, 210);
+        const brightSpec = rgb(255, 246, 218, 252, 254, 255);
+        const sweep = 0.5 + 0.32 * Math.sin(angle);
+
+        const grad = ctx.createLinearGradient(0, 0, w * 0.9, h * 0.75);
+        grad.addColorStop(0, darkMetal);
+        grad.addColorStop(Math.max(0.08, sweep - 0.24), midMetal);
+        grad.addColorStop(Math.max(0.12, Math.min(0.88, sweep)), brightSpec);
+        grad.addColorStop(Math.min(0.94, sweep + 0.22), midMetal);
+        grad.addColorStop(1, darkMetal);
+
+        ctx.save();
+        ctx.globalCompositeOperation = 'source-atop';
+        ctx.globalAlpha = amt * 0.92;
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+
+        // Micro-anisotropic specular glint stripe
+        const glintX = ((phase * layer.speed) % 1) * (w * 1.4) - w * 0.2;
+        const glint = ctx.createLinearGradient(glintX - w * 0.14, 0, glintX + w * 0.14, h * 0.35);
+        glint.addColorStop(0, 'rgba(255,255,255,0)');
+        glint.addColorStop(0.5, `rgba(255,252,240,${(0.45 * amt).toFixed(3)})`);
+        glint.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.fillStyle = glint;
+        ctx.fillRect(0, 0, w, h);
+        ctx.restore();
+        break;
+      }
+
+      case 'letterpress_emboss': {
+        // Tactile print deboss/emboss bevel: crisp top-left highlight & bottom-right shadow
+        const shift = Math.max(1, Math.round(Math.min(w, h) * (0.003 + pNorm * 0.009)));
+        const breathe = 0.85 + 0.15 * Math.cos(angle);
+        const dx = shift * breathe;
+        const dy = shift * breathe;
+
+        // Light rim (top-left)
+        actx.clearRect(0, 0, w, h);
+        actx.drawImage(edgeCanvas, 0, 0);
+        actx.globalCompositeOperation = 'source-in';
+        actx.fillStyle = 'rgba(255,252,245,0.9)';
+        actx.fillRect(0, 0, w, h);
+        actx.globalCompositeOperation = 'source-over';
+
+        ctx.save();
+        ctx.globalCompositeOperation = 'source-atop';
+        ctx.globalAlpha = amt * 0.65;
+        ctx.drawImage(auxCanvas, -dx, -dy);
+
+        // Dark recessed rim (bottom-right)
+        actx.clearRect(0, 0, w, h);
+        actx.drawImage(edgeCanvas, 0, 0);
+        actx.globalCompositeOperation = 'source-in';
+        actx.fillStyle = 'rgba(8,8,10,0.88)';
+        actx.fillRect(0, 0, w, h);
+        actx.globalCompositeOperation = 'source-over';
+
+        ctx.globalAlpha = amt * 0.72;
+        ctx.drawImage(auxCanvas, dx, dy);
+        ctx.restore();
         break;
       }
 
@@ -572,6 +684,47 @@ export function renderComposedIdentity(
         break;
       }
 
+      case 'studio_shadow': {
+        // Directional soft gallery cast shadow with subtle breathing depth
+        const dist = Math.min(w, h) * (0.014 + pNorm * 0.038) * (0.88 + 0.12 * Math.sin(q));
+        const rad = (0.55 + pNorm * 0.6) * Math.PI * 0.5;
+        const offX = Math.cos(rad) * dist;
+        const offY = Math.sin(rad) * dist;
+        const blurPx = Math.max(4, Math.round(Math.min(w, h) * (0.015 + amt * 0.025)));
+
+        ctx.save();
+        ctx.shadowColor = `rgba(0,0,0,${(0.58 * amt).toFixed(3)})`;
+        ctx.shadowBlur = blurPx;
+        ctx.shadowOffsetX = offX;
+        ctx.shadowOffsetY = offY;
+        drawSingle(cx, cy, baseZoom * stretchX, baseZoom * stretchY, baseRad, 1);
+        ctx.restore();
+        break;
+      }
+
+      case 'curtain_reveal': {
+        // High-fashion architectural Venetian/ribbon mask reveal in exact periodic loop
+        const bands = Math.max(3, Math.round(4 + pNorm * 10));
+        const openWave = 0.5 - 0.5 * Math.cos(q); // 0 -> 1 -> 0 smoothly
+        const minOpen = Math.max(0.18, 1 - amt * 0.82);
+        const fillRatio = minOpen + (1 - minOpen) * openWave;
+        const bandW = w / bands;
+
+        ctx.save();
+        ctx.beginPath();
+        for (let i = 0; i < bands; i++) {
+          const stagger = 0.5 - 0.5 * Math.cos(q + (i / bands) * Math.PI * 2);
+          const ratio = Math.min(1, fillRatio * 0.65 + (minOpen + (1 - minOpen) * stagger) * 0.35);
+          const bw = bandW * ratio;
+          const bx = i * bandW + (bandW - bw) * 0.5;
+          ctx.rect(bx, 0, bw + 0.5, h);
+        }
+        ctx.clip();
+        drawSingle(cx, cy, baseZoom * stretchX, baseZoom * stretchY, baseRad, 1);
+        ctx.restore();
+        break;
+      }
+
       default:
         drawSingle(cx, cy, baseZoom * stretchX, baseZoom * stretchY, baseRad, 1);
         break;
@@ -841,6 +994,205 @@ export function applyPostProcessEffects(
           ctx.drawImage(scanvas, 0, 0);
           ctx.restore();
         }
+        break;
+      }
+
+      case 'paper_grain': {
+        // Lightweight archival cotton paper & lithographic stock texture (pre-baked pattern)
+        const tile = getArchivalPaperTile();
+        const pattern = ctx.createPattern(tile, 'repeat');
+        if (pattern) {
+          ctx.save();
+          ctx.globalCompositeOperation = 'soft-light';
+          ctx.globalAlpha = Math.min(0.85, amt * 0.72);
+          ctx.fillStyle = pattern;
+          ctx.fillRect(0, 0, w, h);
+
+          // Optional warm alabaster paper glaze controlled by param
+          if (pNorm > 0.35) {
+            ctx.globalCompositeOperation = 'screen';
+            ctx.globalAlpha = amt * (pNorm - 0.35) * 0.12;
+            ctx.fillStyle = '#f6ecd9';
+            ctx.fillRect(0, 0, w, h);
+          }
+          ctx.restore();
+        }
+        break;
+      }
+
+      case 'editorial_frame': {
+        // Magazine hairline border & precision corner registration crop marks
+        const minSide = Math.min(w, h);
+        const margin = Math.round(minSide * (0.035 + pNorm * 0.065));
+        const markLen = Math.max(10, Math.round(minSide * 0.026));
+        const lw = Math.max(1, Math.round(minSide * 0.0014));
+        const pulseAlpha = (0.45 + 0.38 * amt) * (0.9 + 0.1 * Math.cos(q));
+
+        ctx.save();
+        ctx.strokeStyle = `rgba(244, 236, 224, ${pulseAlpha.toFixed(3)})`;
+        ctx.lineWidth = lw;
+
+        // Hairline inner frame
+        ctx.globalAlpha = 0.55;
+        ctx.strokeRect(margin + 0.5, margin + 0.5, w - margin * 2 - 1, h - margin * 2 - 1);
+
+        // Crisp corner crop marks
+        ctx.globalAlpha = 0.95;
+        const corners: [number, number, number, number][] = [
+          [margin, margin, 1, 1],
+          [w - margin, margin, -1, 1],
+          [margin, h - margin, 1, -1],
+          [w - margin, h - margin, -1, -1],
+        ];
+        for (const [x0, y0, sx, sy] of corners) {
+          ctx.beginPath();
+          ctx.moveTo(x0, y0 + sy * markLen);
+          ctx.lineTo(x0, y0);
+          ctx.lineTo(x0 + sx * markLen, y0);
+          ctx.stroke();
+        }
+
+        // Subtle center edge ticks (top & bottom)
+        const tick = Math.max(5, Math.round(markLen * 0.45));
+        ctx.beginPath();
+        ctx.moveTo(w * 0.5, margin - tick);
+        ctx.lineTo(w * 0.5, margin + tick * 0.5);
+        ctx.moveTo(w * 0.5, h - margin + tick);
+        ctx.lineTo(w * 0.5, h - margin - tick * 0.5);
+        ctx.stroke();
+        ctx.restore();
+        break;
+      }
+
+      case 'editorial_grid': {
+        // Swiss poster column & baseline hairlines with animated registration crosshairs
+        const cols = Math.max(3, Math.round(3 + pNorm * 6));
+        const rows = Math.max(2, Math.round(cols * (h / Math.max(1, w))));
+        const minSide = Math.min(w, h);
+        const pad = Math.round(minSide * 0.05);
+        const innerW = w - pad * 2;
+        const innerH = h - pad * 2;
+        const alpha = (0.12 + amt * 0.34) * (0.9 + 0.1 * Math.sin(q));
+
+        ctx.save();
+        ctx.strokeStyle = `rgba(240, 232, 220, ${alpha.toFixed(3)})`;
+        ctx.lineWidth = Math.max(1, minSide * 0.001);
+
+        for (let c = 0; c <= cols; c++) {
+          const x = pad + (innerW * c) / cols;
+          ctx.beginPath();
+          ctx.moveTo(x, pad);
+          ctx.lineTo(x, h - pad);
+          ctx.stroke();
+        }
+        for (let r = 0; r <= rows; r++) {
+          const y = pad + (innerH * r) / rows;
+          ctx.beginPath();
+          ctx.moveTo(pad, y);
+          ctx.lineTo(w - pad, y);
+          ctx.stroke();
+        }
+
+        // Crosshair accents on alternating intersections
+        const cross = Math.max(4, minSide * 0.009) * (0.85 + 0.25 * Math.abs(Math.sin(q)));
+        ctx.strokeStyle = `rgba(229, 153, 56, ${Math.min(0.85, alpha * 2.1).toFixed(3)})`;
+        for (let c = 1; c < cols; c += 2) {
+          for (let r = 1; r < rows; r += 2) {
+            const x = pad + (innerW * c) / cols;
+            const y = pad + (innerH * r) / rows;
+            ctx.beginPath();
+            ctx.moveTo(x - cross, y);
+            ctx.lineTo(x + cross, y);
+            ctx.moveTo(x, y - cross);
+            ctx.lineTo(x, y + cross);
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+        break;
+      }
+
+      case 'tilt_shift': {
+        // Lightweight optical depth-of-field blur (1/4 resolution downsample + focal band mask)
+        const qw = Math.max(16, Math.round(w / 4));
+        const qh = Math.max(16, Math.round(h / 4));
+        const blurPx = Math.max(2, Math.round(Math.min(qw, qh) * (0.012 + amt * 0.025)));
+
+        // Downsample & blur onto scratch stageCanvas top-left corner
+        sctx.save();
+        sctx.clearRect(0, 0, w, h);
+        sctx.filter = `blur(${blurPx}px)`;
+        sctx.drawImage(ctx.canvas, 0, 0, w, h, 0, 0, qw, qh);
+        sctx.filter = 'none';
+        sctx.restore();
+
+        // Upscale blurred region into full scratch canvas & cut out crisp focal band
+        const bandCenter = h * (0.5 + 0.08 * Math.sin(q));
+        const sharpHalf = h * (0.12 + pNorm * 0.24);
+        const feather = h * 0.22;
+
+        // Draw sharp center onto aux? No, easier: draw blurred top & bottom strips using linear alpha mask on scratch
+        const blurred = makeCanvas(w, h);
+        const bctx = blurred.getContext('2d')!;
+        bctx.imageSmoothingEnabled = true;
+        bctx.imageSmoothingQuality = 'medium';
+        bctx.drawImage(scanvas, 0, 0, qw, qh, 0, 0, w, h);
+
+        // Erase focal band smoothly using destination-out vertical gradient
+        bctx.globalCompositeOperation = 'destination-out';
+        const maskGrad = bctx.createLinearGradient(0, 0, 0, h);
+        const y1 = Math.max(0, (bandCenter - sharpHalf - feather) / h);
+        const y2 = Math.max(y1, Math.min(1, (bandCenter - sharpHalf) / h));
+        const y3 = Math.max(y2, Math.min(1, (bandCenter + sharpHalf) / h));
+        const y4 = Math.max(y3, Math.min(1, (bandCenter + sharpHalf + feather) / h));
+        maskGrad.addColorStop(0, 'rgba(0,0,0,0)');
+        maskGrad.addColorStop(y1, 'rgba(0,0,0,0)');
+        maskGrad.addColorStop(y2, 'rgba(0,0,0,1)');
+        maskGrad.addColorStop(y3, 'rgba(0,0,0,1)');
+        maskGrad.addColorStop(y4, 'rgba(0,0,0,0)');
+        maskGrad.addColorStop(1, 'rgba(0,0,0,0)');
+        bctx.fillStyle = maskGrad;
+        bctx.fillRect(0, 0, w, h);
+
+        ctx.save();
+        ctx.globalAlpha = Math.min(1, 0.55 + amt * 0.45);
+        ctx.drawImage(blurred, 0, 0);
+        ctx.restore();
+        break;
+      }
+
+      case 'editorial_duotone': {
+        // 4 curated print-ink duotone pairs interpolated via param, fast 256-entry LUT
+        const palettes: [[number, number, number], [number, number, number]][] = [
+          [[18, 14, 13], [244, 232, 212]], // Espresso & Alabaster
+          [[24, 13, 12], [236, 132, 84]],  // Obsidian & Terracotta
+          [[11, 18, 34], [228, 236, 248]], // Prussian Ink & Pearl
+          [[18, 28, 22], [238, 218, 174]], // Forest Ink & Champagne
+        ];
+        const idx = Math.min(palettes.length - 1, Math.floor(pNorm * palettes.length));
+        const [dark, light] = palettes[idx];
+        const lutR = new Uint8Array(256);
+        const lutG = new Uint8Array(256);
+        const lutB = new Uint8Array(256);
+        for (let i = 0; i < 256; i++) {
+          const t = i / 255;
+          const s = t * t * (3 - 2 * t);
+          const mix = t * 0.35 + s * 0.65;
+          lutR[i] = Math.round(dark[0] + (light[0] - dark[0]) * mix);
+          lutG[i] = Math.round(dark[1] + (light[1] - dark[1]) * mix);
+          lutB[i] = Math.round(dark[2] + (light[2] - dark[2]) * mix);
+        }
+
+        const img = ctx.getImageData(0, 0, w, h);
+        const d = img.data;
+        const inv = 1 - amt;
+        for (let i = 0; i < d.length; i += 4) {
+          const luma = (d[i] * 54 + d[i + 1] * 183 + d[i + 2] * 19) >> 8;
+          d[i] = Math.round(d[i] * inv + lutR[luma] * amt);
+          d[i + 1] = Math.round(d[i + 1] * inv + lutG[luma] * amt);
+          d[i + 2] = Math.round(d[i + 2] * inv + lutB[luma] * amt);
+        }
+        ctx.putImageData(img, 0, 0);
         break;
       }
 

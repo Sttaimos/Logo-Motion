@@ -36,12 +36,30 @@ import {
   VALID_AUDIO_GROOVES,
   VALID_AUDIO_MODES,
 } from './audioEngine';
+import {
+  BgImageFit,
+  ImageBlendMode,
+  ImageLayer,
+  VALID_BG_IMAGE_FITS,
+  VALID_IMAGE_BLENDS,
+  normalizeImageLayers,
+} from './editorialMedia';
+import {
+  TextMaskFit,
+  TextMaskMode,
+  TextMaskSource,
+  VALID_TEXT_MASK_FITS,
+  VALID_TEXT_MASK_MODES,
+  VALID_TEXT_MASK_SOURCES,
+} from './textMask';
 
 export type SourceMode = 'text' | 'logo';
 export type BuiltinFont =
   | 'bold'
   | 'condensed'
   | 'serif'
+  | 'didone'
+  | 'luxury'
   | 'mono'
   | 'wide'
   | 'retro'
@@ -53,13 +71,23 @@ export type TextCase = 'none' | 'upper' | 'lower';
 export type TextAlign = 'center' | 'left' | 'right';
 export type BackgroundMode = 'tornasol' | 'gradient' | 'solid' | 'black' | ShaderBackgroundMode;
 export type ExportFormat = 'mp4' | 'gif';
-export type PresetCategory = 'all' | '3d' | 'classic' | 'glitch' | 'liquid' | 'kinetic' | 'pattern';
+export type PresetCategory =
+  | 'all'
+  | 'editorial'
+  | '3d'
+  | 'classic'
+  | 'glitch'
+  | 'liquid'
+  | 'kinetic'
+  | 'pattern';
 
 export const BUILTIN_FONTS: { value: BuiltinFont; label: string }[] = [
   { value: 'bold', label: 'Display Bold' },
   { value: 'condensed', label: 'Condensada' },
   { value: 'brutalist', label: 'Industrial Poster' },
   { value: 'wide', label: 'Extended Syne' },
+  { value: 'didone', label: 'Editorial Didone' },
+  { value: 'luxury', label: 'Lujo Cormorant' },
   { value: 'serif', label: 'Editorial Serif' },
   { value: 'mono', label: 'Monoespaciada' },
   { value: 'cyber', label: 'Tech Orbitron' },
@@ -144,6 +172,27 @@ export interface StudioConfig {
   audio_target_effects: number;
   audio_offset: number;
   audio_include_in_mp4: boolean;
+  bg_image_fit: BgImageFit;
+  bg_image_x: number;
+  bg_image_y: number;
+  bg_image_scale: number;
+  bg_image_rotation: number;
+  bg_image_blur: number;
+  bg_image_scrim: number;
+  bg_image_opacity: number;
+  bg_image_blend: ImageBlendMode;
+  bg_image_motion: number;
+  image_layers: ImageLayer[];
+  text_mask_source: TextMaskSource;
+  text_mask_mode: TextMaskMode;
+  text_mask_fit: TextMaskFit;
+  text_mask_scale: number;
+  text_mask_x: number;
+  text_mask_y: number;
+  text_mask_rotation: number;
+  text_mask_opacity: number;
+  text_mask_motion: number;
+  text_mask_matte_color: string;
   effects: EffectLayer[];
 }
 
@@ -225,6 +274,27 @@ export const DEFAULT_CONFIG: StudioConfig = {
   audio_target_effects: 55,
   audio_offset: 0,
   audio_include_in_mp4: true,
+  bg_image_fit: 'cover',
+  bg_image_x: 50,
+  bg_image_y: 50,
+  bg_image_scale: 100,
+  bg_image_rotation: 0,
+  bg_image_blur: 0,
+  bg_image_scrim: 28,
+  bg_image_opacity: 100,
+  bg_image_blend: 'source-over',
+  bg_image_motion: 18,
+  image_layers: [],
+  text_mask_source: 'none',
+  text_mask_mode: 'inside',
+  text_mask_fit: 'cover',
+  text_mask_scale: 115,
+  text_mask_x: 50,
+  text_mask_y: 50,
+  text_mask_rotation: 0,
+  text_mask_opacity: 100,
+  text_mask_motion: 22,
+  text_mask_matte_color: '#111012',
   effects: [],
 };
 
@@ -275,7 +345,21 @@ type NumericConfigKey =
   | 'audio_target_scale'
   | 'audio_target_glow'
   | 'audio_target_effects'
-  | 'audio_offset';
+  | 'audio_offset'
+  | 'bg_image_x'
+  | 'bg_image_y'
+  | 'bg_image_scale'
+  | 'bg_image_rotation'
+  | 'bg_image_blur'
+  | 'bg_image_scrim'
+  | 'bg_image_opacity'
+  | 'bg_image_motion'
+  | 'text_mask_scale'
+  | 'text_mask_x'
+  | 'text_mask_y'
+  | 'text_mask_rotation'
+  | 'text_mask_opacity'
+  | 'text_mask_motion';
 
 export const RANGES: Record<NumericConfigKey, [number, number]> = {
   width: [320, 3840],
@@ -325,6 +409,20 @@ export const RANGES: Record<NumericConfigKey, [number, number]> = {
   audio_target_glow: [0, 100],
   audio_target_effects: [0, 100],
   audio_offset: [0, 3600],
+  bg_image_x: [0, 100],
+  bg_image_y: [0, 100],
+  bg_image_scale: [50, 220],
+  bg_image_rotation: [-180, 180],
+  bg_image_blur: [0, 30],
+  bg_image_scrim: [0, 90],
+  bg_image_opacity: [0, 100],
+  bg_image_motion: [0, 100],
+  text_mask_scale: [50, 250],
+  text_mask_x: [0, 100],
+  text_mask_y: [0, 100],
+  text_mask_rotation: [-180, 180],
+  text_mask_opacity: [0, 100],
+  text_mask_motion: [0, 100],
 };
 
 const INT_KEYS = new Set<NumericConfigKey>([
@@ -345,7 +443,14 @@ const INT_KEYS = new Set<NumericConfigKey>([
   'audio_bpm',
 ]);
 
-const COLOR_KEYS = ['color', 'outline_color', 'bg_a', 'bg_b', 'bg_c'] as const;
+const COLOR_KEYS = [
+  'color',
+  'outline_color',
+  'bg_a',
+  'bg_b',
+  'bg_c',
+  'text_mask_matte_color',
+] as const;
 const VALID_SOURCES: readonly SourceMode[] = ['text', 'logo'];
 const VALID_BACKGROUNDS: readonly BackgroundMode[] = [
   'tornasol',
@@ -512,6 +617,25 @@ export function normalizeConfig(
     raw.audio_include_in_mp4 !== undefined
       ? raw.audio_include_in_mp4 === true
       : out.audio_include_in_mp4;
+
+  const bgFit = String(raw.bg_image_fit ?? out.bg_image_fit);
+  out.bg_image_fit = VALID_BG_IMAGE_FITS.has(bgFit) ? (bgFit as BgImageFit) : 'cover';
+
+  const bgBlend = String(raw.bg_image_blend ?? out.bg_image_blend);
+  out.bg_image_blend = VALID_IMAGE_BLENDS.has(bgBlend) ? (bgBlend as ImageBlendMode) : 'source-over';
+
+  out.image_layers = raw.image_layers !== undefined ? normalizeImageLayers(raw.image_layers) : [];
+
+  const tmSource = String(raw.text_mask_source ?? out.text_mask_source);
+  out.text_mask_source = VALID_TEXT_MASK_SOURCES.has(tmSource)
+    ? (tmSource as TextMaskSource)
+    : 'none';
+
+  const tmMode = String(raw.text_mask_mode ?? out.text_mask_mode);
+  out.text_mask_mode = VALID_TEXT_MASK_MODES.has(tmMode) ? (tmMode as TextMaskMode) : 'inside';
+
+  const tmFit = String(raw.text_mask_fit ?? out.text_mask_fit);
+  out.text_mask_fit = VALID_TEXT_MASK_FITS.has(tmFit) ? (tmFit as TextMaskFit) : 'cover';
 
   out.effects = raw.effects !== undefined ? normalizeEffectLayers(raw.effects) : [];
 
@@ -1579,6 +1703,411 @@ export const STUDIO_PRESETS: StudioPreset[] = [
       effects: [fx('metallic_sweep', 45, 1, 40)],
     },
   },
+  // Phase 7 — Modern Editorial Pro Presets
+  {
+    id: 'haute_couture',
+    name: 'Haute Couture',
+    category: 'editorial',
+    subtitle: 'Editorial Didone + Foil Oro + Papel Algodón + Folio de revista.',
+    swatches: ['#12100e', '#d8b474', '#f7f2e8'],
+    patch: {
+      font: 'didone',
+      text_weight: 800,
+      text_case: 'upper',
+      tracking: 8,
+      line_gap: -4,
+      scale: 74,
+      thickness: 1,
+      color: '#f5ecdc',
+      outline_color: '#d8b474',
+      fill_min: 100,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 4,
+      pulse: 0.6,
+      cycles: 1,
+      glow: 18,
+      depth: 0,
+      background: 'silk',
+      bg_a: '#100e0d',
+      bg_b: '#2b221a',
+      bg_c: '#6e5638',
+      shimmer: 42,
+      light_speed: 1,
+      light: 22,
+      grain: 6,
+      particles: 0,
+      vignette: 42,
+      bloom: 24,
+      halation: 14,
+      color_grade: 'alabaster_warm',
+      effects: [
+        fx('metallic_foil', 86, 1, 22),
+        fx('studio_shadow', 55, 1, 45),
+        fx('paper_grain', 44, 1, 58),
+        fx('editorial_frame', 74, 1, 42),
+      ],
+    },
+  },
+  {
+    id: 'vogue_noir',
+    name: 'Vogue Noir',
+    category: 'editorial',
+    subtitle: 'Plata-gelatina B&N + Tilt-Shift óptico + Relieve Letterpress + Halación.',
+    swatches: ['#09090b', '#e5e5e7', '#71717a'],
+    patch: {
+      font: 'luxury',
+      text_weight: 700,
+      text_case: 'upper',
+      tracking: 12,
+      line_gap: 2,
+      scale: 76,
+      thickness: 0,
+      color: '#f6f6f7',
+      outline_color: '#ffffff',
+      fill_min: 100,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 5,
+      pulse: 0.8,
+      cycles: 1,
+      glow: 14,
+      depth: 0,
+      background: 'gradient',
+      bg_a: '#070709',
+      bg_b: '#1f2025',
+      bg_c: '#0b0b0e',
+      shimmer: 28,
+      light_speed: 1,
+      light: 28,
+      grain: 11,
+      particles: 0,
+      vignette: 56,
+      bloom: 28,
+      halation: 26,
+      color_grade: 'vogue_mono',
+      effects: [
+        fx('letterpress_emboss', 76, 1, 48),
+        fx('tilt_shift', 64, 1, 46),
+        fx('paper_grain', 38, 1, 35),
+        fx('editorial_frame', 62, 1, 36),
+      ],
+    },
+  },
+  {
+    id: 'galeria_suiza',
+    name: 'Galería Suiza',
+    category: 'editorial',
+    subtitle: 'Retícula Suiza + capas asimétricas + Sombra de Estudio + Alabastro.',
+    swatches: ['#f4efe6', '#1c1917', '#b45309'],
+    patch: {
+      font: 'bold',
+      text_case: 'upper',
+      scale: 72,
+      thickness: 0,
+      color: '#191716',
+      outline_color: '#9a3412',
+      fill_min: 100,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 3,
+      pulse: 0.4,
+      cycles: 1,
+      glow: 0,
+      depth: 0,
+      background: 'solid',
+      bg_a: '#efe9de',
+      bg_b: '#d6ccbc',
+      bg_c: '#9a3412',
+      shimmer: 12,
+      light_speed: 1,
+      light: 10,
+      grain: 5,
+      particles: 0,
+      vignette: 18,
+      bloom: 0,
+      halation: 0,
+      color_grade: 'alabaster_warm',
+      text_layers: [
+        createTextLayer({
+          id: 'ed_swiss_1',
+          text: 'VOL. 07 · COLECCIÓN',
+          x: 50,
+          y: 23,
+          scale: 14,
+          font: 'mono',
+          weight: 500,
+          tracking: 16,
+          color: '#78350f',
+          outlineColor: '#78350f',
+          thickness: 0,
+          phaseOffset: 0,
+        }),
+        createTextLayer({
+          id: 'ed_swiss_2',
+          text: 'ATELIER',
+          x: 50,
+          y: 50,
+          scale: 66,
+          font: 'didone',
+          weight: 800,
+          tracking: 4,
+          color: '#181615',
+          outlineColor: '#181615',
+          thickness: 0,
+          phaseOffset: 12,
+        }),
+        createTextLayer({
+          id: 'ed_swiss_3',
+          text: 'EDICIÓN ESPECIAL',
+          x: 50,
+          y: 77,
+          scale: 16,
+          font: 'condensed',
+          weight: 700,
+          tracking: 18,
+          color: '#9a3412',
+          outlineColor: '#9a3412',
+          thickness: 0,
+          phaseOffset: 24,
+        }),
+      ],
+      effects: [
+        fx('studio_shadow', 42, 1, 35),
+        fx('editorial_grid', 56, 1, 55),
+        fx('paper_grain', 52, 1, 65),
+        fx('editorial_frame', 78, 1, 40),
+      ],
+    },
+  },
+  {
+    id: 'revista_milan',
+    name: 'Revista Milán',
+    category: 'editorial',
+    subtitle: 'Máscara Cortina + Foil Plata + Seda GPU + Editorial Chrome.',
+    swatches: ['#0c0f15', '#d9dee6', '#94a3b8'],
+    patch: {
+      font: 'didone',
+      text_weight: 800,
+      text_case: 'upper',
+      tracking: 10,
+      scale: 76,
+      thickness: 1,
+      color: '#eef2f7',
+      outline_color: '#cbd5e1',
+      fill_min: 100,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 4,
+      pulse: 0.6,
+      cycles: 1,
+      glow: 20,
+      depth: 0,
+      background: 'silk',
+      bg_a: '#090c12',
+      bg_b: '#1f2937',
+      bg_c: '#64748b',
+      shimmer: 52,
+      light_speed: 1,
+      light: 26,
+      grain: 6,
+      particles: 0,
+      vignette: 44,
+      bloom: 26,
+      halation: 10,
+      color_grade: 'editorial_chrome',
+      effects: [
+        fx('metallic_foil', 88, 1, 88),
+        fx('curtain_reveal', 68, 1, 44),
+        fx('paper_grain', 34, 1, 32),
+        fx('editorial_frame', 66, 1, 45),
+      ],
+    },
+  },
+  {
+    id: 'monografia_3d',
+    name: 'Monografía 3D',
+    category: 'editorial',
+    subtitle: 'Monolito 3D cristal/cromo de galería + Papel Algodón + Folio.',
+    swatches: ['#151210', '#e5c89b', '#a89f91'],
+    patch: {
+      font: 'luxury',
+      text_weight: 700,
+      text_case: 'upper',
+      tracking: 8,
+      scale: 74,
+      thickness: 1,
+      color: '#f8f2e6',
+      outline_color: '#d8b474',
+      fill_min: 100,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 3,
+      pulse: 0.5,
+      cycles: 1,
+      glow: 16,
+      depth: 0,
+      background: 'gradient',
+      bg_a: '#12100f',
+      bg_b: '#2e2620',
+      bg_c: '#171412',
+      shimmer: 35,
+      light_speed: 1,
+      light: 22,
+      grain: 7,
+      particles: 0,
+      vignette: 46,
+      mode_3d: 'monolith',
+      material_3d: 'chrome',
+      spin_3d: 1,
+      tilt_3d: 12,
+      repeat_3d: 1,
+      scale_3d: 102,
+      bloom: 22,
+      halation: 12,
+      color_grade: 'alabaster_warm',
+      effects: [
+        fx('metallic_foil', 65, 1, 30),
+        fx('paper_grain', 40, 1, 55),
+        fx('editorial_frame', 72, 1, 38),
+      ],
+    },
+  },
+  {
+    id: 'poster_bienal',
+    name: 'Póster Bienal',
+    category: 'editorial',
+    subtitle: 'Duotono Editorial terracota/tinta + Letterpress + Retícula Suiza.',
+    swatches: ['#1c1412', '#c85a32', '#f3e5d0'],
+    patch: {
+      font: 'brutalist',
+      text_case: 'upper',
+      tracking: 4,
+      line_gap: -10,
+      scale: 82,
+      thickness: 2,
+      color: '#f5e7d3',
+      outline_color: '#d97745',
+      fill_min: 92,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 6,
+      pulse: 0.8,
+      cycles: 1,
+      glow: 12,
+      depth: 0,
+      background: 'aurora',
+      bg_a: '#160f0d',
+      bg_b: '#7c2d12',
+      bg_c: '#d97745',
+      shimmer: 48,
+      light_speed: 1,
+      light: 24,
+      grain: 9,
+      particles: 0,
+      vignette: 40,
+      bloom: 18,
+      halation: 16,
+      color_grade: 'none',
+      effects: [
+        fx('letterpress_emboss', 72, 1, 50),
+        fx('editorial_grid', 48, 1, 45),
+        fx('editorial_duotone', 78, 1, 28),
+        fx('paper_grain', 46, 1, 60),
+        fx('editorial_frame', 70, 1, 42),
+      ],
+    },
+  },
+  {
+    id: 'editorial_cutout',
+    name: 'Calado Editorial',
+    category: 'editorial',
+    subtitle: 'Máscara de texto calada (Knockout) sobre placa alabastro con aurora viva.',
+    swatches: ['#f1ebe0', '#c26d2d', '#1c3d4a'],
+    patch: {
+      font: 'brutalist',
+      text_case: 'upper',
+      tracking: 3,
+      line_gap: -10,
+      scale: 84,
+      thickness: 1.5,
+      color: '#f7f2e8',
+      outline_color: '#1b1917',
+      fill_min: 100,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 4,
+      pulse: 0.6,
+      cycles: 1,
+      glow: 0,
+      depth: 0,
+      background: 'aurora',
+      bg_a: '#0b141c',
+      bg_b: '#c85a2a',
+      bg_c: '#2a7f8e',
+      shimmer: 86,
+      light_speed: 1,
+      light: 42,
+      grain: 8,
+      particles: 16,
+      vignette: 26,
+      bloom: 14,
+      halation: 10,
+      color_grade: 'alabaster_warm',
+      text_mask_source: 'backdrop',
+      text_mask_mode: 'knockout',
+      text_mask_matte_color: '#f1ebe0',
+      text_mask_opacity: 96,
+      text_mask_motion: 20,
+      effects: [fx('paper_grain', 42, 1, 60), fx('editorial_frame', 76, 1, 42)],
+    },
+  },
+  {
+    id: 'prism_mask',
+    name: 'Máscara Cromática',
+    category: 'editorial',
+    subtitle: 'Clipping Mask de flujo cromático animado dentro de letras Didone.',
+    swatches: ['#0c0c10', '#d8a35d', '#6388a8'],
+    patch: {
+      font: 'didone',
+      text_weight: 800,
+      text_case: 'upper',
+      tracking: 8,
+      line_gap: -6,
+      scale: 80,
+      thickness: 1.5,
+      color: '#f5ecdc',
+      outline_color: '#e6c896',
+      fill_min: 100,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 6,
+      pulse: 0.8,
+      cycles: 1,
+      glow: 20,
+      depth: 0,
+      background: 'gradient',
+      bg_a: '#0b0b0e',
+      bg_b: '#c98842',
+      bg_c: '#4c7596',
+      shimmer: 35,
+      light_speed: 1,
+      light: 20,
+      grain: 7,
+      particles: 0,
+      vignette: 52,
+      bloom: 24,
+      halation: 16,
+      color_grade: 'editorial_chrome',
+      text_mask_source: 'gradient_flow',
+      text_mask_mode: 'inside',
+      text_mask_scale: 120,
+      text_mask_rotation: 28,
+      text_mask_opacity: 100,
+      text_mask_motion: 65,
+      effects: [fx('studio_shadow', 52, 1, 42), fx('editorial_frame', 66, 1, 40)],
+    },
+  },
 ];
 
 export interface ResolutionOption {
@@ -1606,6 +2135,11 @@ export interface PortableProject {
     logoName?: string;
     fontDataUrl?: string;
     fontName?: string;
+    bgImageDataUrl?: string;
+    bgImageName?: string;
+    textMaskDataUrl?: string;
+    textMaskName?: string;
+    imageLayerAssets?: Record<string, string>;
   };
 }
 
@@ -1642,6 +2176,33 @@ export function parseProjectJson(text: string): PortableProject {
     assets.fontDataUrl = rawAssets.fontDataUrl;
     assets.fontName = typeof rawAssets.fontName === 'string' ? rawAssets.fontName.slice(0, 80) : 'custom.ttf';
   }
+  if (
+    typeof rawAssets.bgImageDataUrl === 'string' &&
+    rawAssets.bgImageDataUrl.startsWith('data:image/')
+  ) {
+    assets.bgImageDataUrl = rawAssets.bgImageDataUrl;
+    assets.bgImageName =
+      typeof rawAssets.bgImageName === 'string' ? rawAssets.bgImageName.slice(0, 80) : 'fondo.jpg';
+  }
+  if (
+    typeof rawAssets.textMaskDataUrl === 'string' &&
+    rawAssets.textMaskDataUrl.startsWith('data:image/')
+  ) {
+    assets.textMaskDataUrl = rawAssets.textMaskDataUrl;
+    assets.textMaskName =
+      typeof rawAssets.textMaskName === 'string' ? rawAssets.textMaskName.slice(0, 80) : 'mascara.jpg';
+  }
+  if (rawAssets.imageLayerAssets && typeof rawAssets.imageLayerAssets === 'object') {
+    const map: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawAssets.imageLayerAssets as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.startsWith('data:image/')) {
+        map[k.slice(0, 48)] = v;
+      }
+    }
+    if (Object.keys(map).length > 0) {
+      assets.imageLayerAssets = map;
+    }
+  }
 
   return {
     schema: 1,
@@ -1657,6 +2218,10 @@ export function fontStackForBuiltin(font: BuiltinFont): string {
       return '"Oswald", "Arial Narrow", sans-serif';
     case 'serif':
       return '"Playfair Display", Georgia, serif';
+    case 'didone':
+      return '"Bodoni Moda", "Playfair Display", Georgia, serif';
+    case 'luxury':
+      return '"Cormorant Garamond", "Playfair Display", Georgia, serif';
     case 'mono':
       return '"JetBrains Mono", "Courier New", monospace';
     case 'wide':

@@ -4,7 +4,16 @@
  */
 
 export type ShaderBackgroundMode = 'aurora' | 'nebula' | 'prism' | 'laser' | 'silk';
-export type ColorGradePreset = 'none' | 'cinema' | 'amber' | 'cyber' | 'noir' | 'velvet';
+export type ColorGradePreset =
+  | 'none'
+  | 'cinema'
+  | 'amber'
+  | 'cyber'
+  | 'noir'
+  | 'velvet'
+  | 'vogue_mono'
+  | 'alabaster_warm'
+  | 'editorial_chrome';
 export type ExportQuality = 'standard' | 'hd2x';
 
 export const SHADER_BACKGROUND_IDS: readonly ShaderBackgroundMode[] = [
@@ -24,6 +33,9 @@ export const VALID_COLOR_GRADES = new Set<string>([
   'cyber',
   'noir',
   'velvet',
+  'vogue_mono',
+  'alabaster_warm',
+  'editorial_chrome',
 ]);
 
 export const VALID_EXPORT_QUALITIES = new Set<string>(['standard', 'hd2x']);
@@ -54,6 +66,9 @@ export const COLOR_GRADES: ColorGradeMeta[] = [
   { id: 'cyber', label: 'Cyber Neón' },
   { id: 'noir', label: 'Noir Plata' },
   { id: 'velvet', label: 'Terciopelo Nocturno' },
+  { id: 'vogue_mono', label: 'Vogue Mono (Plata-Gelatina)' },
+  { id: 'alabaster_warm', label: 'Alabastro Warm (Editorial)' },
+  { id: 'editorial_chrome', label: 'Editorial Chrome (Moda)' },
 ];
 
 export function isShaderBackground(mode: string): mode is ShaderBackgroundMode {
@@ -174,6 +189,30 @@ export function buildColorGradeLut(grade: ColorGradePreset): ColorGradeLut | nul
       gamma = [1.03, 0.97, 1.02];
       gain = [1.06, 1.0, 0.94];
       saturation = 1.06;
+      break;
+    case 'vogue_mono':
+      // Crisp high-fashion silver-gelatin B&W with velvet obsidian shadows & pearl highlights
+      contrast = 0.56;
+      lift = [-0.014, -0.014, -0.012];
+      gamma = [1.03, 1.03, 1.03];
+      gain = [1.08, 1.07, 1.06];
+      saturation = 0.04;
+      break;
+    case 'alabaster_warm':
+      // Archival cotton paper highlights with deep espresso editorial shadows
+      contrast = 0.28;
+      lift = [0.018, 0.008, -0.012];
+      gamma = [1.04, 1.01, 0.94];
+      gain = [1.07, 1.03, 0.93];
+      saturation = 0.88;
+      break;
+    case 'editorial_chrome':
+      // Fashion-print cool slate shadows with luminous pearlescent whites
+      contrast = 0.36;
+      lift = [-0.008, 0.004, 0.024];
+      gamma = [0.99, 1.01, 1.04];
+      gain = [1.05, 1.05, 1.07];
+      saturation = 0.92;
       break;
   }
 

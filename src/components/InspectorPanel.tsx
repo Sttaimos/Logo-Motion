@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { RotateCcw } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { Image as ImageIcon, RotateCcw, Trash2, Upload } from 'lucide-react';
 import {
   BackgroundMode,
   DEFAULT_CONFIG,
@@ -16,6 +16,18 @@ import {
   SHADER_BACKGROUNDS,
   isShaderBackground,
 } from '../engine/hdMath';
+import {
+  BgImageFit,
+  IMAGE_BLEND_OPTIONS,
+  ImageBlendMode,
+} from '../engine/editorialMedia';
+import {
+  TEXT_MASK_MODE_OPTIONS,
+  TEXT_MASK_SOURCE_OPTIONS,
+  TextMaskFit,
+  TextMaskMode,
+  TextMaskSource,
+} from '../engine/textMask';
 import type { AnalyzedAudioTrack } from '../engine/audioEngine';
 import { AudioPanel } from './AudioPanel';
 
@@ -23,6 +35,10 @@ interface InspectorPanelProps {
   config: StudioConfig;
   selectedLayerId: string | null;
   hasCombinedLogo: boolean;
+  bgImagePreviewUrl: string | null;
+  bgImageName: string;
+  textMaskPreviewUrl: string | null;
+  textMaskName: string;
   audioTrack: AnalyzedAudioTrack | null;
   audioFileName: string;
   audioBusy: boolean;
@@ -30,6 +46,10 @@ interface InspectorPanelProps {
   onSelectLayer: (id: string | null) => void;
   onPatchConfig: (patch: Partial<StudioConfig>) => void;
   onResetInspector: () => void;
+  onUploadBgImage: (file: File) => void;
+  onClearBgImage: () => void;
+  onUploadTextMaskImage: (file: File) => void;
+  onClearTextMaskImage: () => void;
   onUploadAudio: (file: File) => void;
   onClearAudio: () => void;
   onToggleAudioMute: () => void;
@@ -128,6 +148,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   config,
   selectedLayerId,
   hasCombinedLogo,
+  bgImagePreviewUrl,
+  bgImageName,
+  textMaskPreviewUrl,
+  textMaskName,
   audioTrack,
   audioFileName,
   audioBusy,
@@ -135,11 +159,17 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onSelectLayer,
   onPatchConfig,
   onResetInspector,
+  onUploadBgImage,
+  onClearBgImage,
+  onUploadTextMaskImage,
+  onClearTextMaskImage,
   onUploadAudio,
   onClearAudio,
   onToggleAudioMute,
 }) => {
   const [activeTab, setActiveTab] = useState<InspectorTab>('efectos');
+  const bgFileInputRef = useRef<HTMLInputElement>(null);
+  const textMaskFileInputRef = useRef<HTMLInputElement>(null);
   const isMultiLayer = config.source === 'text' && config.text_layers.length > 0;
   const isLogoSelected = config.source === 'text' && hasCombinedLogo && selectedLayerId === '__logo__';
   const activeTextLayer =
@@ -368,6 +398,320 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               />
             </div>
 
+            {/* Text Masking / Clipping Mask */}
+            <div
+              className="pt-4 border-t border-white/[0.07] space-y-3"
+              data-testid="text-mask-section"
+            >
+              <input
+                ref={textMaskFileInputRef}
+                type="file"
+                data-testid="text-mask-file-input"
+                accept="image/png,image/jpeg,image/webp"
+                aria-label="Subir imagen para máscara de texto"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) onUploadTextMaskImage(file);
+                  e.target.value = '';
+                }}
+              />
+
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-medium text-[#f5f2eb]">
+                  Máscara de texto (Clipping Mask)
+                </p>
+                {config.text_mask_source !== 'none' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onPatchConfig({
+                        text_mask_source: 'none',
+                        text_mask_mode: DEFAULT_CONFIG.text_mask_mode,
+                        text_mask_scale: DEFAULT_CONFIG.text_mask_scale,
+                        text_mask_x: DEFAULT_CONFIG.text_mask_x,
+                        text_mask_y: DEFAULT_CONFIG.text_mask_y,
+                        text_mask_rotation: DEFAULT_CONFIG.text_mask_rotation,
+                        text_mask_opacity: DEFAULT_CONFIG.text_mask_opacity,
+                        text_mask_motion: DEFAULT_CONFIG.text_mask_motion,
+                        text_mask_matte_color: DEFAULT_CONFIG.text_mask_matte_color,
+                      })
+                    }
+                    className="text-[11px] text-[#8c909c] hover:text-[#f5f2eb] transition-colors"
+                  >
+                    Quitar
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="text-mask-source-select"
+                  className="block text-[11px] text-[#969aa6]"
+                >
+                  Relleno recortado
+                </label>
+                <select
+                  id="text-mask-source-select"
+                  data-testid="text-mask-source-select"
+                  value={config.text_mask_source}
+                  onChange={(e) => {
+                    const nextSource = e.target.value as TextMaskSource;
+                    onPatchConfig({
+                      text_mask_source: nextSource,
+                      ...(nextSource !== 'none' && config.fill_min < 80
+                        ? { fill_min: 100, fill_max: 100 }
+                        : {}),
+                    });
+                  }}
+                  className="w-full rounded-lg bg-[#0d0e11] border border-white/[0.09] focus:border-[#e59938]/70 focus:outline-none px-3 py-2 text-xs text-[#f5f2eb]"
+                >
+                  {TEXT_MASK_SOURCE_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id} className="bg-[#141519]">
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-[#8c909c] leading-snug">
+                  {TEXT_MASK_SOURCE_OPTIONS.find((o) => o.id === config.text_mask_source)
+                    ?.description}
+                </p>
+              </div>
+
+              {config.text_mask_source !== 'none' && (
+                <div className="space-y-3 pt-1">
+                  <div className="space-y-1.5">
+                    <span className="block text-[11px] text-[#969aa6]">Modo de máscara</span>
+                    <div
+                      role="radiogroup"
+                      aria-label="Modo de máscara de texto"
+                      className="grid grid-cols-2 gap-1 p-0.5 bg-[#0d0e11] rounded-lg border border-white/[0.06]"
+                    >
+                      {TEXT_MASK_MODE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="radio"
+                          data-testid={`text-mask-mode-${opt.id}`}
+                          aria-checked={config.text_mask_mode === opt.id}
+                          onClick={() => onPatchConfig({ text_mask_mode: opt.id as TextMaskMode })}
+                          className={`py-1.5 px-2 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap ${
+                            config.text_mask_mode === opt.id
+                              ? 'bg-[#23262f] text-[#f5f2eb]'
+                              : 'text-[#8c909c] hover:text-[#d5d2ca]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {config.text_mask_source === 'custom' && (
+                    <div>
+                      {textMaskPreviewUrl ? (
+                        <div className="rounded-lg border border-white/[0.09] bg-[#0d0e11] p-2.5 flex items-center gap-2.5">
+                          <div className="w-10 h-10 rounded-md bg-[#181a22] border border-white/10 overflow-hidden shrink-0">
+                            <img
+                              src={textMaskPreviewUrl}
+                              alt="Textura para máscara de texto"
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-medium text-[#f5f2eb] truncate">
+                              {textMaskName || 'Imagen de máscara'}
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => textMaskFileInputRef.current?.click()}
+                              className="text-[11px] text-[#e59938] hover:underline mt-0.5"
+                            >
+                              Cambiar imagen
+                            </button>
+                          </div>
+                          <button
+                            type="button"
+                            data-testid="clear-text-mask-btn"
+                            onClick={onClearTextMaskImage}
+                            aria-label="Quitar imagen de máscara"
+                            className="p-1.5 text-[#8c909c] hover:text-red-400 rounded-md hover:bg-white/[0.06] transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid="upload-text-mask-btn"
+                          onClick={() => textMaskFileInputRef.current?.click()}
+                          className="w-full rounded-lg border border-dashed border-white/18 hover:border-[#e59938]/70 bg-[#0d0e11] hover:bg-[#16181f] px-3 py-3.5 text-center transition-colors flex flex-col items-center gap-1"
+                        >
+                          <div className="flex items-center gap-1.5 text-[#e59938]">
+                            <ImageIcon className="w-4 h-4" aria-hidden="true" />
+                            <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                          </div>
+                          <span className="text-xs font-medium text-[#f5f2eb]">
+                            Subir foto o textura para las letras
+                          </span>
+                          <span className="text-[11px] text-[#7f838f]">PNG, JPEG o WebP</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {config.text_mask_source === 'bg_image' && !bgImagePreviewUrl && (
+                    <div className="rounded-lg border border-[#e59938]/25 bg-[#e59938]/[0.06] p-2.5 flex items-center justify-between gap-2">
+                      <p className="text-[11px] text-[#d5d2ca] leading-snug">
+                        Aún no hay fotografía de fondo cargada.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('fondo')}
+                        className="px-2 py-1 text-[11px] font-medium text-[#f0b45d] bg-[#e59938]/15 hover:bg-[#e59938]/25 rounded-md whitespace-nowrap shrink-0"
+                      >
+                        Ir a Fondo
+                      </button>
+                    </div>
+                  )}
+
+                  {config.text_mask_mode === 'knockout' && (
+                    <div className="space-y-2.5 rounded-lg border border-white/[0.07] bg-[#0e0f13] p-2.5">
+                      <ColorRow
+                        id="color-text-mask-matte"
+                        label="Placa editorial"
+                        value={config.text_mask_matte_color}
+                        onChange={(text_mask_matte_color) =>
+                          onPatchConfig({ text_mask_matte_color })
+                        }
+                      />
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onPatchConfig({ text_mask_matte_color: '#111012' })}
+                          className="py-1 px-2 text-[11px] font-medium text-[#c8c4bc] bg-[#1a1c23] hover:bg-[#232631] border border-white/[0.08] rounded-md transition-colors"
+                        >
+                          Obsidiana
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onPatchConfig({ text_mask_matte_color: '#f1ebe0' })}
+                          className="py-1 px-2 text-[11px] font-medium text-[#c8c4bc] bg-[#1a1c23] hover:bg-[#232631] border border-white/[0.08] rounded-md transition-colors"
+                        >
+                          Alabastro
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <SliderRow
+                    id="slider-text-mask-opacity"
+                    label={
+                      config.text_mask_mode === 'knockout'
+                        ? 'Opacidad de placa'
+                        : 'Intensidad de máscara'
+                    }
+                    value={config.text_mask_opacity}
+                    min={0}
+                    max={100}
+                    suffix="%"
+                    onChange={(text_mask_opacity) => onPatchConfig({ text_mask_opacity })}
+                  />
+
+                  {!(config.text_mask_mode === 'knockout' && config.text_mask_source === 'backdrop') && (
+                    <>
+                      {(config.text_mask_source === 'custom' ||
+                        config.text_mask_source === 'bg_image') && (
+                        <div className="space-y-1">
+                          <span className="block text-[11px] text-[#969aa6]">Ajuste de imagen</span>
+                          <div
+                            role="radiogroup"
+                            aria-label="Ajuste de imagen de máscara"
+                            className="grid grid-cols-2 gap-0.5 p-0.5 bg-[#0d0e11] rounded-md border border-white/[0.06]"
+                          >
+                            {(
+                              [
+                                { id: 'cover', label: 'Cubrir' },
+                                { id: 'contain', label: 'Contener' },
+                              ] as { id: TextMaskFit; label: string }[]
+                            ).map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                role="radio"
+                                aria-checked={config.text_mask_fit === opt.id}
+                                onClick={() => onPatchConfig({ text_mask_fit: opt.id })}
+                                className={`py-1 text-[10px] font-medium rounded transition-colors ${
+                                  config.text_mask_fit === opt.id
+                                    ? 'bg-[#23262f] text-[#f5f2eb]'
+                                    : 'text-[#8c909c] hover:text-[#d5d2ca]'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <SliderRow
+                        id="slider-text-mask-scale"
+                        label="Zoom interno"
+                        value={config.text_mask_scale}
+                        min={50}
+                        max={250}
+                        suffix="%"
+                        onChange={(text_mask_scale) => onPatchConfig({ text_mask_scale })}
+                      />
+
+                      {config.text_mask_source !== 'gradient_flow' && (
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <SliderRow
+                            id="slider-text-mask-x"
+                            label="Encuadre X"
+                            value={config.text_mask_x}
+                            min={0}
+                            max={100}
+                            suffix="%"
+                            onChange={(text_mask_x) => onPatchConfig({ text_mask_x })}
+                          />
+                          <SliderRow
+                            id="slider-text-mask-y"
+                            label="Encuadre Y"
+                            value={config.text_mask_y}
+                            min={0}
+                            max={100}
+                            suffix="%"
+                            onChange={(text_mask_y) => onPatchConfig({ text_mask_y })}
+                          />
+                        </div>
+                      )}
+
+                      <SliderRow
+                        id="slider-text-mask-rot"
+                        label="Ángulo de textura"
+                        value={config.text_mask_rotation}
+                        min={-180}
+                        max={180}
+                        suffix="°"
+                        onChange={(text_mask_rotation) => onPatchConfig({ text_mask_rotation })}
+                      />
+
+                      <SliderRow
+                        id="slider-text-mask-motion"
+                        label="Movimiento interno (loop)"
+                        value={config.text_mask_motion}
+                        min={0}
+                        max={100}
+                        suffix="%"
+                        onChange={(text_mask_motion) => onPatchConfig({ text_mask_motion })}
+                      />
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
             <div className="pt-4 border-t border-white/[0.07] space-y-3.5">
               <p className="text-xs font-medium text-[#f5f2eb]">Transición contorno → relleno</p>
               <SliderRow
@@ -483,6 +827,229 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     />
                   )}
                 </div>
+              )}
+            </div>
+
+            {/* Custom Background Photo Upload & Manipulation */}
+            <div className="pt-4 border-t border-white/[0.07] space-y-3" data-testid="bg-image-section">
+              <input
+                ref={bgFileInputRef}
+                type="file"
+                data-testid="bg-image-file-input"
+                accept="image/png,image/jpeg,image/webp"
+                aria-label="Subir fotografía o textura de fondo"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) onUploadBgImage(file);
+                  e.target.value = '';
+                }}
+              />
+
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-medium text-[#f5f2eb]">Imagen de fondo</p>
+                {bgImagePreviewUrl && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onPatchConfig({
+                        bg_image_x: 50,
+                        bg_image_y: 50,
+                        bg_image_scale: 100,
+                        bg_image_rotation: 0,
+                        bg_image_blur: 0,
+                        bg_image_scrim: 30,
+                        bg_image_opacity: 100,
+                        bg_image_motion: 18,
+                      })
+                    }
+                    className="text-[11px] text-[#8c909c] hover:text-[#f5f2eb] transition-colors"
+                  >
+                    Restablecer foto
+                  </button>
+                )}
+              </div>
+
+              {bgImagePreviewUrl ? (
+                <div className="space-y-3">
+                  <div className="rounded-lg border border-white/[0.09] bg-[#0d0e11] p-2.5 flex items-center gap-2.5">
+                    <div className="w-11 h-11 rounded-md bg-[#181a22] border border-white/10 overflow-hidden shrink-0">
+                      <img
+                        src={bgImagePreviewUrl}
+                        alt="Fondo personalizado"
+                        className="w-full h-full object-cover"
+                      />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-medium text-[#f5f2eb] truncate">
+                        {bgImageName || 'Fondo cargado'}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => bgFileInputRef.current?.click()}
+                        className="text-[11px] text-[#e59938] hover:underline mt-0.5"
+                      >
+                        Cambiar imagen
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="clear-bg-image-btn"
+                      onClick={onClearBgImage}
+                      aria-label="Quitar imagen de fondo"
+                      className="p-1.5 text-[#8c909c] hover:text-red-400 rounded-md hover:bg-white/[0.06] transition-colors"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+
+                  {/* Fit & Blend */}
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <span className="block text-[11px] text-[#969aa6]">Ajuste</span>
+                      <div
+                        role="radiogroup"
+                        aria-label="Ajuste de imagen de fondo"
+                        className="grid grid-cols-2 gap-0.5 p-0.5 bg-[#0d0e11] rounded-md border border-white/[0.06]"
+                      >
+                        {(
+                          [
+                            { id: 'cover', label: 'Cubrir' },
+                            { id: 'contain', label: 'Contener' },
+                          ] as { id: BgImageFit; label: string }[]
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={config.bg_image_fit === opt.id}
+                            onClick={() => onPatchConfig({ bg_image_fit: opt.id })}
+                            className={`py-1 text-[10px] font-medium rounded transition-colors ${
+                              config.bg_image_fit === opt.id
+                                ? 'bg-[#23262f] text-[#f5f2eb]'
+                                : 'text-[#8c909c] hover:text-[#d5d2ca]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label htmlFor="bg-blend-select" className="block text-[11px] text-[#969aa6]">
+                        Fusión
+                      </label>
+                      <select
+                        id="bg-blend-select"
+                        value={config.bg_image_blend}
+                        onChange={(e) =>
+                          onPatchConfig({ bg_image_blend: e.target.value as ImageBlendMode })
+                        }
+                        className="w-full rounded-md bg-[#0d0e11] border border-white/[0.09] px-2 py-1 text-[11px] text-[#f5f2eb]"
+                      >
+                        {IMAGE_BLEND_OPTIONS.map((b) => (
+                          <option key={b.id} value={b.id} className="bg-[#141519]">
+                            {b.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <SliderRow
+                    id="slider-bg-zoom"
+                    label="Zoom de foto"
+                    value={config.bg_image_scale}
+                    min={50}
+                    max={250}
+                    suffix="%"
+                    onChange={(bg_image_scale) => onPatchConfig({ bg_image_scale })}
+                  />
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <SliderRow
+                      id="slider-bg-x"
+                      label="Encuadre X"
+                      value={config.bg_image_x}
+                      min={0}
+                      max={100}
+                      suffix="%"
+                      onChange={(bg_image_x) => onPatchConfig({ bg_image_x })}
+                    />
+                    <SliderRow
+                      id="slider-bg-y"
+                      label="Encuadre Y"
+                      value={config.bg_image_y}
+                      min={0}
+                      max={100}
+                      suffix="%"
+                      onChange={(bg_image_y) => onPatchConfig({ bg_image_y })}
+                    />
+                  </div>
+                  <SliderRow
+                    id="slider-bg-rot"
+                    label="Rotación de foto"
+                    value={config.bg_image_rotation}
+                    min={-180}
+                    max={180}
+                    suffix="°"
+                    onChange={(bg_image_rotation) => onPatchConfig({ bg_image_rotation })}
+                  />
+                  <SliderRow
+                    id="slider-bg-blur"
+                    label="Desenfoque de fondo"
+                    value={config.bg_image_blur}
+                    min={0}
+                    max={24}
+                    suffix=" px"
+                    onChange={(bg_image_blur) => onPatchConfig({ bg_image_blur })}
+                  />
+                  <SliderRow
+                    id="slider-bg-scrim"
+                    label="Velo de contraste"
+                    value={config.bg_image_scrim}
+                    min={0}
+                    max={90}
+                    suffix="%"
+                    onChange={(bg_image_scrim) => onPatchConfig({ bg_image_scrim })}
+                  />
+                  <SliderRow
+                    id="slider-bg-opacity"
+                    label="Opacidad de foto"
+                    value={config.bg_image_opacity}
+                    min={0}
+                    max={100}
+                    suffix="%"
+                    onChange={(bg_image_opacity) => onPatchConfig({ bg_image_opacity })}
+                  />
+                  <SliderRow
+                    id="slider-bg-motion"
+                    label="Movimiento Ken Burns"
+                    value={config.bg_image_motion}
+                    min={0}
+                    max={100}
+                    suffix="%"
+                    onChange={(bg_image_motion) => onPatchConfig({ bg_image_motion })}
+                  />
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="upload-bg-image-btn"
+                  onClick={() => bgFileInputRef.current?.click()}
+                  className="w-full rounded-lg border border-dashed border-white/18 hover:border-[#e59938]/70 bg-[#0d0e11] hover:bg-[#16181f] px-3 py-4 text-center transition-colors flex flex-col items-center gap-1.5"
+                >
+                  <div className="flex items-center gap-1.5 text-[#e59938]">
+                    <ImageIcon className="w-4 h-4" aria-hidden="true" />
+                    <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                  </div>
+                  <span className="text-xs font-medium text-[#f5f2eb]">
+                    Subir fotografía o textura de fondo
+                  </span>
+                  <span className="text-[11px] text-[#7f838f]">
+                    PNG, JPEG o WebP · Con Ken Burns y velo
+                  </span>
+                </button>
               )}
             </div>
 

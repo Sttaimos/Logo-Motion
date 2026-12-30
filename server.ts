@@ -48,17 +48,22 @@ interface ExportJob {
   dir: string;
   format: 'mp4' | 'gif';
   quality: 'standard' | 'hd2x';
+  frameExt: 'jpg' | 'png';
   width: number;
   height: number;
   fps: number;
   totalFrames: number;
   receivedFrames: number;
+  receivedIndices: Set<number>;
   status: 'uploading' | 'encoding' | 'done' | 'cancelled' | 'error';
+  stageProgress: number;
+  errorMessage: string | null;
   outputPath: string;
   audioPath: string | null;
   audioOffset: number;
   bytes: number;
   createdAt: number;
+  lastActivityAt: number;
   activeProc: ChildProcess | null;
 }
 
@@ -108,16 +113,21 @@ async function cleanupJobDir(dir: string): Promise<void> {
   }
 }
 
-// Cleanup stale temp exports (> 30 min) periodically
+// Cleanup stale temp exports (> 30 min) and abandoned uploads (> 5 min idle) periodically
 setInterval(() => {
-  const cutoff = Date.now() - 30 * 60 * 1000;
+  const now = Date.now();
+  const doneCutoff = now - 30 * 60 * 1000;
+  const uploadIdleCutoff = now - 5 * 60 * 1000;
   for (const [id, job] of jobs.entries()) {
-    if (job.createdAt < cutoff && job.status !== 'encoding' && job.status !== 'uploading') {
+    const expiredDone =
+      job.status !== 'encoding' && job.status !== 'uploading' && job.createdAt < doneCutoff;
+    const abandonedUpload = job.status === 'uploading' && job.lastActivityAt < uploadIdleCutoff;
+    if (expiredDone || abandonedUpload) {
       jobs.delete(id);
       void cleanupJobDir(job.dir);
     }
   }
-}, 10 * 60 * 1000).unref();
+}, 2 * 60 * 1000).unref();
 
 async function createApp() {
   const app = express();
@@ -136,6 +146,7 @@ async function createApp() {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const format = body.format === 'gif' ? 'gif' : body.format === 'mp4' ? 'mp4' : null;
     const quality = body.quality === 'hd2x' ? 'hd2x' : 'standard';
+    const frameExt: 'jpg' | 'png' = body.frameFormat === 'jpg' ? 'jpg' : 'png';
     const width = Number(body.width);
     const height = Number(body.height);
     const fps = Number(body.fps);
@@ -188,22 +199,28 @@ async function createApp() {
     const dir = path.join(EXPORT_ROOT, id);
     await fs.mkdir(dir, { recursive: true });
 
+    const now = Date.now();
     const job: ExportJob = {
       id,
       dir,
       format,
       quality,
+      frameExt,
       width,
       height,
       fps,
       totalFrames,
       receivedFrames: 0,
+      receivedIndices: new Set<number>(),
       status: 'uploading',
+      stageProgress: 0,
+      errorMessage: null,
       outputPath: path.join(dir, `output.${format}`),
       audioPath: null,
       audioOffset: 0,
       bytes: 0,
-      createdAt: Date.now(),
+      createdAt: now,
+      lastActivityAt: now,
       activeProc: null,
     };
     jobs.set(id, job);
@@ -213,100 +230,101 @@ async function createApp() {
   const ALLOWED_AUDIO_EXTS = new Set(['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'webm']);
   app.post(
     '/api/export/:id/audio',
-    express.raw({ type: 'application/octet-stream', limit: '26mb' }),
+    express.raw({ type: () => true, limit: '32mb' }),
     async (req, res) => {
-      const { id } = req.params;
-      if (!JOB_ID_RE.test(id)) {
-        res.status(404).json({ error: 'Trabajo inexistente.' });
-        return;
-      }
-      const job = jobs.get(id);
-      if (!job) {
-        res.status(404).json({ error: 'Trabajo inexistente.' });
-        return;
-      }
-      if (job.status !== 'uploading' || job.format !== 'mp4') {
-        res.status(400).json({ error: 'Este trabajo no admite pista de audio.' });
-        return;
-      }
-      const buf = req.body as Buffer;
-      if (!Buffer.isBuffer(buf) || buf.length < 32) {
-        res.status(400).json({ error: 'Archivo de audio vacío.' });
-        return;
-      }
-      const rawExt = String(req.query.ext ?? 'mp3').toLowerCase().replace(/[^a-z0-9]/g, '');
-      const ext = ALLOWED_AUDIO_EXTS.has(rawExt) ? rawExt : 'mp3';
-      const offsetRaw = Number(req.query.offset ?? 0);
-      const safeOffset = Number.isFinite(offsetRaw) ? Math.max(0, Math.min(3600, offsetRaw)) : 0;
+      try {
+        const { id } = req.params;
+        if (!JOB_ID_RE.test(id)) {
+          res.status(404).json({ error: 'Trabajo inexistente.' });
+          return;
+        }
+        const job = jobs.get(id);
+        if (!job) {
+          res.status(404).json({ error: 'Trabajo inexistente.' });
+          return;
+        }
+        if (job.status !== 'uploading' || job.format !== 'mp4') {
+          res.status(400).json({ error: 'Este trabajo no admite pista de audio.' });
+          return;
+        }
+        const buf = req.body as Buffer;
+        if (!Buffer.isBuffer(buf) || buf.length < 32) {
+          res.status(400).json({ error: 'Archivo de audio vacío.' });
+          return;
+        }
+        const rawExt = String(req.query.ext ?? 'mp3').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const ext = ALLOWED_AUDIO_EXTS.has(rawExt) ? rawExt : 'mp3';
+        const offsetRaw = Number(req.query.offset ?? 0);
+        const safeOffset = Number.isFinite(offsetRaw) ? Math.max(0, Math.min(3600, offsetRaw)) : 0;
 
-      const audioPath = path.join(job.dir, `audio.${ext}`);
-      await fs.writeFile(audioPath, buf);
-      job.audioPath = audioPath;
-      job.audioOffset = safeOffset;
-      res.json({ ok: true });
+        const audioPath = path.join(job.dir, `audio.${ext}`);
+        await fs.writeFile(audioPath, buf);
+        job.audioPath = audioPath;
+        job.audioOffset = safeOffset;
+        job.lastActivityAt = Date.now();
+        res.json({ ok: true });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Error guardando pista de audio.';
+        res.status(500).json({ error: msg });
+      }
     }
   );
 
   app.post(
     '/api/export/:id/frame/:index',
-    express.raw({ type: 'application/octet-stream', limit: '16mb' }),
+    express.raw({ type: () => true, limit: '32mb' }),
     async (req, res) => {
-      const { id, index: indexStr } = req.params;
-      if (!JOB_ID_RE.test(id)) {
-        res.status(404).json({ error: 'Trabajo inexistente.' });
-        return;
-      }
-      const job = jobs.get(id);
-      if (!job) {
-        res.status(404).json({ error: 'Trabajo inexistente.' });
-        return;
-      }
-      if (job.status === 'cancelled') {
-        res.status(409).json({ error: 'Exportación cancelada.' });
-        return;
-      }
-      if (job.status !== 'uploading') {
-        res.status(400).json({ error: 'El trabajo no acepta más fotogramas.' });
-        return;
-      }
+      try {
+        const { id, index: indexStr } = req.params;
+        if (!JOB_ID_RE.test(id)) {
+          res.status(404).json({ error: 'Trabajo inexistente.' });
+          return;
+        }
+        const job = jobs.get(id);
+        if (!job) {
+          res.status(404).json({ error: 'Trabajo inexistente.' });
+          return;
+        }
+        if (job.status === 'cancelled') {
+          res.status(409).json({ error: 'Exportación cancelada.' });
+          return;
+        }
+        if (job.status !== 'uploading') {
+          res.status(400).json({ error: 'El trabajo no acepta más fotogramas.' });
+          return;
+        }
 
-      const index = Number(indexStr);
-      if (!Number.isInteger(index) || index < 0 || index >= job.totalFrames) {
-        res.status(400).json({ error: 'Índice de fotograma inválido.' });
-        return;
-      }
+        const index = Number(indexStr);
+        if (!Number.isInteger(index) || index < 0 || index >= job.totalFrames) {
+          res.status(400).json({ error: 'Índice de fotograma inválido.' });
+          return;
+        }
 
-      const buf = req.body as Buffer;
-      if (!Buffer.isBuffer(buf) || buf.length < 32) {
-        res.status(400).json({ error: 'Datos de fotograma vacíos.' });
-        return;
-      }
+        const buf = req.body as Buffer;
+        if (!Buffer.isBuffer(buf) || buf.length < 32) {
+          res.status(400).json({ error: 'Datos de fotograma vacíos.' });
+          return;
+        }
 
-      const fileName = `frame_${String(index).padStart(5, '0')}.png`;
-      await fs.writeFile(path.join(job.dir, fileName), buf);
-      job.receivedFrames += 1;
-      res.json({ ok: true, received: job.receivedFrames });
+        const fileName = `frame_${String(index).padStart(5, '0')}.${job.frameExt}`;
+        await fs.writeFile(path.join(job.dir, fileName), buf);
+        job.receivedIndices.add(index);
+        job.receivedFrames = job.receivedIndices.size;
+        job.lastActivityAt = Date.now();
+        res.json({ ok: true, received: job.receivedFrames });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Error guardando fotograma en servidor.';
+        res.status(500).json({ error: msg });
+      }
     }
   );
 
-  app.post('/api/export/:id/finish', async (req, res) => {
-    const { id } = req.params;
-    if (!JOB_ID_RE.test(id)) {
-      res.status(404).json({ error: 'Trabajo inexistente.' });
-      return;
-    }
-    const job = jobs.get(id);
-    if (!job) {
-      res.status(404).json({ error: 'Trabajo inexistente.' });
-      return;
-    }
-    if (job.status === 'cancelled') {
-      res.status(409).json({ error: 'Exportación cancelada.' });
-      return;
-    }
-
+  async function encodeExportJob(job: ExportJob): Promise<void> {
+    const inputPattern = path.join(job.dir, `frame_%05d.${job.frameExt}`);
     job.status = 'encoding';
-    const inputPattern = path.join(job.dir, 'frame_%05d.png');
+    job.stageProgress = job.format === 'gif' ? 82 : 88;
+    job.errorMessage = null;
+    job.lastActivityAt = Date.now();
 
     try {
       if (job.format === 'mp4') {
@@ -319,6 +337,8 @@ async function createApp() {
           '-y',
           '-framerate',
           String(job.fps),
+          '-start_number',
+          '0',
           '-i',
           inputPattern,
         ];
@@ -376,14 +396,18 @@ async function createApp() {
           '-y',
           '-framerate',
           String(job.fps),
+          '-start_number',
+          '0',
           '-i',
           inputPattern,
           '-vf',
-          'palettegen=stats_mode=full',
+          'palettegen=max_colors=256:stats_mode=full',
           '-frames:v',
           '1',
           palettePath,
         ]);
+        job.stageProgress = 91;
+        job.lastActivityAt = Date.now();
         await runFfmpeg(job, [
           '-hide_banner',
           '-loglevel',
@@ -391,19 +415,23 @@ async function createApp() {
           '-y',
           '-framerate',
           String(job.fps),
+          '-start_number',
+          '0',
           '-i',
           inputPattern,
           '-i',
           palettePath,
           '-lavfi',
-          'paletteuse=dither=bayer:bayer_scale=3',
+          'paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle',
+          '-gifflags',
+          '+transdiff',
           '-loop',
           '0',
           job.outputPath,
         ]);
       }
 
-      // Remove intermediate frame PNGs, audio & palette, keep final file for download
+      // Remove intermediate frame files, audio & palette, keep final file for download
       const entries = await fs.readdir(job.dir);
       await Promise.all(
         entries
@@ -417,6 +445,58 @@ async function createApp() {
       const stat = await fs.stat(job.outputPath);
       job.bytes = stat.size;
       job.status = 'done';
+      job.stageProgress = 98;
+      job.lastActivityAt = Date.now();
+    } catch (err) {
+      const wasCancelled = (job.status as ExportJob['status']) === 'cancelled';
+      const message = err instanceof Error ? err.message : 'Error al codificar el archivo final.';
+      if (!wasCancelled) {
+        job.status = 'error';
+        job.errorMessage = message;
+      }
+      await cleanupJobDir(job.dir);
+      throw err;
+    }
+  }
+
+  app.post('/api/export/:id/finish', async (req, res) => {
+    const { id } = req.params;
+    if (!JOB_ID_RE.test(id)) {
+      res.status(404).json({ error: 'Trabajo inexistente.' });
+      return;
+    }
+    const job = jobs.get(id);
+    if (!job) {
+      res.status(404).json({ error: 'Trabajo inexistente.' });
+      return;
+    }
+    if (job.status === 'cancelled') {
+      res.status(409).json({ error: 'Exportación cancelada.' });
+      return;
+    }
+    if (job.receivedFrames === 0) {
+      res.status(400).json({ error: 'No se recibieron fotogramas para codificar.' });
+      return;
+    }
+
+    // Async mode: kick off FFmpeg in background and return immediately so reverse proxies never time out
+    if (req.query.async === '1') {
+      if (job.status === 'uploading') {
+        job.status = 'encoding';
+        job.stageProgress = job.format === 'gif' ? 82 : 88;
+        void encodeExportJob(job).catch(() => undefined);
+      }
+      res.status(202).json({
+        id: job.id,
+        format: job.format,
+        status: job.status,
+        progress: job.stageProgress,
+      });
+      return;
+    }
+
+    try {
+      await encodeExportJob(job);
 
       if (req.query.binary === '1') {
         const mime = job.format === 'mp4' ? 'video/mp4' : 'image/gif';
@@ -425,7 +505,7 @@ async function createApp() {
             ? req.query.name.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || 'logo-motion'
             : 'logo-motion';
         res.setHeader('Content-Type', mime);
-        res.setHeader('Content-Length', String(stat.size));
+        res.setHeader('Content-Length', String(job.bytes));
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('Content-Disposition', `attachment; filename="${safeName}.${job.format}"`);
         res.sendFile(job.outputPath, () => {
@@ -443,13 +523,45 @@ async function createApp() {
       });
     } catch (err) {
       const wasCancelled = (job.status as ExportJob['status']) === 'cancelled';
-      if (!wasCancelled) {
-        job.status = 'error';
-      }
-      await cleanupJobDir(job.dir);
       const message = err instanceof Error ? err.message : 'Error al codificar.';
       res.status(wasCancelled ? 409 : 500).json({ error: message });
     }
+  });
+
+  app.get('/api/export/:id/status', (req, res) => {
+    const { id } = req.params;
+    if (!JOB_ID_RE.test(id)) {
+      res.status(404).json({ error: 'Trabajo inexistente.' });
+      return;
+    }
+    const job = jobs.get(id);
+    if (!job) {
+      res.status(404).json({ error: 'Trabajo inexistente.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      id: job.id,
+      format: job.format,
+      status: job.status,
+      bytes: job.bytes,
+      progress: job.stageProgress,
+      error: job.errorMessage,
+    });
+  });
+
+  app.post('/api/export/:id/cleanup', async (req, res) => {
+    const { id } = req.params;
+    if (!JOB_ID_RE.test(id)) {
+      res.status(404).json({ error: 'Trabajo inexistente.' });
+      return;
+    }
+    const job = jobs.get(id);
+    if (job && job.status === 'done') {
+      jobs.delete(id);
+      await cleanupJobDir(job.dir);
+    }
+    res.json({ ok: true });
   });
 
   app.post('/api/export/:id/cancel', async (req, res) => {
@@ -491,12 +603,51 @@ async function createApp() {
         ? req.query.name.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || 'logo-motion'
         : 'logo-motion';
 
+    const totalSize = job.bytes || fsSync.statSync(job.outputPath).size;
     res.setHeader('Content-Type', mime);
     res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Accept-Ranges', 'bytes');
+
+    // Support HTTP Range requests so large GIFs / 4K MP4s download in safe chunks below proxy size limits
+    const rangeHeader = req.headers.range;
+    if (rangeHeader && typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+      const match = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader.trim());
+      if (match) {
+        const start = Number(match[1]);
+        const end = match[2] ? Math.min(totalSize - 1, Number(match[2])) : totalSize - 1;
+        if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && start <= end && start < totalSize) {
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+          res.setHeader('Content-Length', String(end - start + 1));
+          const stream = fsSync.createReadStream(job.outputPath, { start, end });
+          stream.on('error', () => {
+            if (!res.headersSent) res.status(500).end();
+            else res.end();
+          });
+          stream.pipe(res);
+          return;
+        }
+      }
+      res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
+      return;
+    }
+
     if (!inline) {
       res.setHeader('Content-Disposition', `attachment; filename="${safeName}.${job.format}"`);
     }
+    res.setHeader('Content-Length', String(totalSize));
     res.sendFile(job.outputPath);
+  });
+
+  // Always return JSON for /api errors (e.g., 413 PayloadTooLargeError) instead of HTML
+  app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const e = err as { status?: number; statusCode?: number; type?: string; message?: string };
+    const status = e.status || e.statusCode || (e.type === 'entity.too.large' ? 413 : 500);
+    const message =
+      status === 413
+        ? 'El fotograma excede el tamaño máximo permitido por el servidor.'
+        : e.message || 'Error interno en la API de exportación.';
+    res.status(status).json({ error: message });
   });
 
   if (IS_PROD) {

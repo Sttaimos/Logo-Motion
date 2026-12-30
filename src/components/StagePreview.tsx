@@ -33,11 +33,24 @@ import { snapPositionToGuides, updateTextLayer } from '../engine/layers';
 import { TYPO_SHAPES } from '../engine/typoArt';
 import { MODES_3D } from '../engine/scene3dMath';
 import { ExportQuality, isShaderBackground } from '../engine/hdMath';
+import {
+  PreviewQuality,
+  computeAdaptivePreviewPlan,
+  updateImageLayer,
+} from '../engine/editorialMedia';
 import type { AnalyzedAudioTrack } from '../engine/audioEngine';
 
 interface StagePreviewProps {
   config: StudioConfig;
   logoImage: HTMLImageElement | null;
+  bgImage: HTMLImageElement | null;
+  bgPreviewImage: HTMLImageElement | HTMLCanvasElement | null;
+  textMaskImage: HTMLImageElement | null;
+  textMaskPreviewImage: HTMLImageElement | HTMLCanvasElement | null;
+  imageAssets: Record<string, HTMLImageElement>;
+  imagePreviewAssets: Record<string, HTMLImageElement | HTMLCanvasElement>;
+  previewQuality: PreviewQuality;
+  onPreviewQualityChange: (q: PreviewQuality) => void;
   customFontFamily: string | null;
   audioTrack: AnalyzedAudioTrack | null;
   audioUrl: string | null;
@@ -85,6 +98,14 @@ type DragSession =
 export const StagePreview: React.FC<StagePreviewProps> = ({
   config,
   logoImage,
+  bgImage,
+  bgPreviewImage,
+  textMaskImage,
+  textMaskPreviewImage,
+  imageAssets,
+  imagePreviewAssets,
+  previewQuality,
+  onPreviewQualityChange,
   customFontFamily,
   audioTrack,
   audioUrl,
@@ -166,23 +187,53 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
   isExportingRef.current = isExporting;
   durationRef.current = config.duration;
 
-  // Preview resolution keeps exact aspect ratio while remaining crisp and 60fps responsive
-  const previewDims = useMemo(() => {
-    const maxW = 860;
-    const maxH = 520;
-    const ratio = Math.min(1, maxW / config.width, maxH / config.height);
-    return {
-      w: Math.max(2, Math.floor((config.width * ratio) / 2) * 2),
-      h: Math.max(2, Math.floor((config.height * ratio) / 2) * 2),
-    };
-  }, [config.width, config.height]);
+  const activeEffectsCount = config.effects.filter((l) => l.enabled && l.intensity > 0).length;
+  const visibleImageLayerCount = config.image_layers.filter(
+    (l) => l.visible && Boolean(imagePreviewAssets[l.id])
+  ).length;
 
-  // Rebuild MotionRenderer whenever visual config, logo, or custom font changes
+  // Adaptive lightweight preview plan: dynamically scales preview canvas & FPS pacing
+  // based on scene complexity while leaving full-resolution MP4/GIF/PNG export untouched.
+  const previewPlan = useMemo(
+    () =>
+      computeAdaptivePreviewPlan({
+        stageW: config.width,
+        stageH: config.height,
+        fps: config.fps,
+        quality: previewQuality,
+        activeEffects: activeEffectsCount,
+        is3D: config.mode_3d !== 'none',
+        isShaderBg: isShaderBackground(config.background),
+        hasCinemaPost:
+          config.bloom > 0 || config.halation > 0 || config.color_grade !== 'none',
+        hasBgImage: Boolean(bgPreviewImage),
+        imageLayerCount: visibleImageLayerCount,
+      }),
+    [
+      config.width,
+      config.height,
+      config.fps,
+      previewQuality,
+      activeEffectsCount,
+      config.mode_3d,
+      config.background,
+      config.bloom,
+      config.halation,
+      config.color_grade,
+      bgPreviewImage,
+      visibleImageLayerCount,
+    ]
+  );
+
+  const targetFpsRef = useRef(previewPlan.targetFps);
+  targetFpsRef.current = previewPlan.targetFps;
+
+  // Rebuild MotionRenderer whenever visual config, media, or adaptive preview dimensions change
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    canvas.width = previewDims.w;
-    canvas.height = previewDims.h;
+    canvas.width = previewPlan.width;
+    canvas.height = previewPlan.height;
 
     if (config.source === 'logo' && !logoImage) {
       rendererRef.current = null;
@@ -190,13 +241,16 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (ctx) {
         ctx.fillStyle = '#0c0d10';
-        ctx.fillRect(0, 0, previewDims.w, previewDims.h);
+        ctx.fillRect(0, 0, previewPlan.width, previewPlan.height);
       }
       return;
     }
 
-    const renderer = new MotionRenderer(config, previewDims.w, previewDims.h, {
+    const renderer = new MotionRenderer(config, previewPlan.width, previewPlan.height, {
       logoImage,
+      bgImage: bgPreviewImage,
+      textMaskImage: textMaskPreviewImage,
+      imageAssets: imagePreviewAssets,
       customFontFamily,
       audioTrack,
     });
@@ -214,7 +268,18 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
       }
       renderer.dispose();
     };
-  }, [config, previewDims.w, previewDims.h, logoImage, customFontFamily, audioTrack, fontVersion]);
+  }, [
+    config,
+    previewPlan.width,
+    previewPlan.height,
+    logoImage,
+    bgPreviewImage,
+    textMaskPreviewImage,
+    imagePreviewAssets,
+    customFontFamily,
+    audioTrack,
+    fontVersion,
+  ]);
 
   // Synchronized preview playback for uploaded audio tracks
   useEffect(() => {
@@ -248,10 +313,11 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
     };
   }, [isPlaying, isExporting, config.audio_mode, config.audio_offset, config.duration, audioUrl, audioMuted]);
 
-  // Real-time periodic playback loop (never triggers 60Hz React state churn)
+  // Real-time periodic playback loop paced by adaptive targetFps
   useEffect(() => {
     let rafId = 0;
     let lastTime = performance.now();
+    let lastDraw = 0;
     let lastUiSync = lastTime;
 
     const tick = (now: number) => {
@@ -266,9 +332,14 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
       ) {
         const nextPhase = (phaseRef.current + dt / Math.max(1, durationRef.current)) % 1;
         phaseRef.current = nextPhase;
-        const ctx = canvasRef.current.getContext('2d', { willReadFrequently: true });
-        if (ctx) {
-          rendererRef.current.renderFrame(ctx, nextPhase);
+
+        const minFrameInterval = 1000 / Math.max(10, targetFpsRef.current);
+        if (now - lastDraw >= minFrameInterval - 1) {
+          lastDraw = now;
+          const ctx = canvasRef.current.getContext('2d', { willReadFrequently: true });
+          if (ctx) {
+            rendererRef.current.renderFrame(ctx, nextPhase);
+          }
         }
         if (now - lastUiSync > 90) {
           lastUiSync = now;
@@ -294,13 +365,31 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
     }
   };
 
+  // Full-resolution PNG snapshot using original uncompressed assets (independent of preview quality)
   const handleSnapshotPng = () => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const link = document.createElement('a');
-    link.href = canvas.toDataURL('image/png');
-    link.download = `fotograma-${Math.round(phaseRef.current * 100)}.png`;
-    link.click();
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = config.width;
+    outCanvas.height = config.height;
+    const ctx = outCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+
+    const fullRenderer = new MotionRenderer(config, config.width, config.height, {
+      logoImage,
+      bgImage,
+      textMaskImage,
+      imageAssets,
+      customFontFamily,
+      audioTrack,
+    });
+    try {
+      fullRenderer.renderFrame(ctx, phaseRef.current);
+      const link = document.createElement('a');
+      link.href = outCanvas.toDataURL('image/png');
+      link.download = `fotograma-${config.width}x${config.height}-${Math.round(phaseRef.current * 100)}.png`;
+      link.click();
+    } finally {
+      fullRenderer.dispose();
+    }
   };
 
   const handleFullscreen = () => {
@@ -320,7 +409,6 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
   const exportValidation = validateExportSettings(config, exportFormat);
   const currentSeconds = (phase * config.duration).toFixed(2);
   const needsLogo = config.source === 'logo' && !logoImage;
-  const activeEffectsCount = config.effects.filter((l) => l.enabled && l.intensity > 0).length;
   const activeShapeLabel =
     config.source === 'text' && config.typo_shape !== 'none'
       ? TYPO_SHAPES.find((s) => s.id === config.typo_shape)?.label ?? null
@@ -333,10 +421,11 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
     config.source === 'text' ? config.text_layers.length : 0;
   const hasCombinedLogo =
     config.source === 'text' && config.logo_overlay_enabled && Boolean(logoImage);
-  const isDirectEditEnabled =
+  const isTextDirectEditEnabled =
     config.mode_3d === 'none' &&
     config.source === 'text' &&
     (activeLayerCount > 0 || hasCombinedLogo);
+  const isDirectEditEnabled = isTextDirectEditEnabled || visibleImageLayerCount > 0;
 
   const handleLayerPointerDown = (
     e: React.PointerEvent<HTMLDivElement>,
@@ -351,13 +440,21 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
 
     const cfg = configRef.current;
     const isLogo = id === '__logo__';
-    const layer = isLogo ? null : cfg.text_layers.find((l) => l.id === id);
-    if (!isLogo && !layer) return;
+    const isImage = id.startsWith('img:');
+    const imgId = isImage ? id.slice(4) : null;
+    const imageLayer = imgId ? cfg.image_layers.find((l) => l.id === imgId) ?? null : null;
+    const textLayer = !isLogo && !isImage ? cfg.text_layers.find((l) => l.id === id) ?? null : null;
+    if (!isLogo && !imageLayer && !textLayer) return;
 
     const siblings: { x: number; y: number }[] = [];
     for (const other of cfg.text_layers) {
       if (other.visible && other.id !== id) {
         siblings.push({ x: other.x, y: other.y });
+      }
+    }
+    for (const otherImg of cfg.image_layers) {
+      if (otherImg.visible && `img:${otherImg.id}` !== id) {
+        siblings.push({ x: otherImg.x, y: otherImg.y });
       }
     }
     if (!isLogo && hasCombinedLogo) {
@@ -376,8 +473,8 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
       pointerId: e.pointerId,
       startClientX: e.clientX,
       startClientY: e.clientY,
-      startX: isLogo ? cfg.logo_x : layer!.x,
-      startY: isLogo ? cfg.logo_y : layer!.y,
+      startX: isLogo ? cfg.logo_x : imageLayer ? imageLayer.x : textLayer!.x,
+      startY: isLogo ? cfg.logo_y : imageLayer ? imageLayer.y : textLayer!.y,
       rectWidth: frameRect.width,
       rectHeight: frameRect.height,
       siblings,
@@ -397,8 +494,11 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
 
     const cfg = configRef.current;
     const isLogo = id === '__logo__';
-    const layer = isLogo ? null : cfg.text_layers.find((l) => l.id === id);
-    if (!isLogo && !layer) return;
+    const isImage = id.startsWith('img:');
+    const imgId = isImage ? id.slice(4) : null;
+    const imageLayer = imgId ? cfg.image_layers.find((l) => l.id === imgId) ?? null : null;
+    const textLayer = !isLogo && !isImage ? cfg.text_layers.find((l) => l.id === id) ?? null : null;
+    if (!isLogo && !imageLayer && !textLayer) return;
 
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -412,7 +512,7 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
       pointerId: e.pointerId,
       startClientX: e.clientX,
       startClientY: e.clientY,
-      startScale: isLogo ? cfg.logo_scale : layer!.scale,
+      startScale: isLogo ? cfg.logo_scale : imageLayer ? imageLayer.scale : textLayer!.scale,
       rectWidth: frameRect.width,
       rectHeight: frameRect.height,
     };
@@ -445,6 +545,13 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
 
       if (session.id === '__logo__') {
         onPatchConfig({ logo_x: snapped.x, logo_y: snapped.y });
+      } else if (session.id.startsWith('img:')) {
+        onPatchConfig({
+          image_layers: updateImageLayer(configRef.current.image_layers, session.id.slice(4), {
+            x: snapped.x,
+            y: snapped.y,
+          }),
+        });
       } else {
         onPatchConfig({
           text_layers: updateTextLayer(configRef.current.text_layers, session.id, {
@@ -460,7 +567,8 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
       ((e.clientX - session.startClientX) / session.rectWidth +
         (e.clientY - session.startClientY) / session.rectHeight) *
       65;
-    const nextScale = Math.round(Math.max(8, Math.min(95, session.startScale + deltaDiag)));
+    const maxScale = session.id.startsWith('img:') ? 140 : 95;
+    const nextScale = Math.round(Math.max(8, Math.min(maxScale, session.startScale + deltaDiag)));
 
     setActiveGuides({
       guideX: null,
@@ -470,6 +578,12 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
 
     if (session.id === '__logo__') {
       onPatchConfig({ logo_scale: nextScale });
+    } else if (session.id.startsWith('img:')) {
+      onPatchConfig({
+        image_layers: updateImageLayer(configRef.current.image_layers, session.id.slice(4), {
+          scale: nextScale,
+        }),
+      });
     } else {
       onPatchConfig({
         text_layers: updateTextLayer(configRef.current.text_layers, session.id, {
@@ -489,19 +603,44 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
   const interactiveItems = useMemo(() => {
     if (!isDirectEditEnabled) return [] as { id: string; label: string; bounds: LayerBounds }[];
     const items: { id: string; label: string; bounds: LayerBounds }[] = [];
-    if (hasCombinedLogo && config.logo_z === 'back' && layerBounds['__logo__']) {
-      items.push({ id: '__logo__', label: 'Logotipo', bounds: layerBounds['__logo__'] });
-    }
-    for (const layer of config.text_layers) {
-      if (layer.visible && layerBounds[layer.id]) {
-        items.push({ id: layer.id, label: layer.text, bounds: layerBounds[layer.id] });
+
+    for (const imgLayer of config.image_layers) {
+      const key = `img:${imgLayer.id}`;
+      if (imgLayer.visible && imgLayer.z === 'back' && layerBounds[key]) {
+        items.push({ id: key, label: imgLayer.name, bounds: layerBounds[key] });
       }
     }
-    if (hasCombinedLogo && config.logo_z === 'front' && layerBounds['__logo__']) {
-      items.push({ id: '__logo__', label: 'Logotipo', bounds: layerBounds['__logo__'] });
+
+    if (isTextDirectEditEnabled) {
+      if (hasCombinedLogo && config.logo_z === 'back' && layerBounds['__logo__']) {
+        items.push({ id: '__logo__', label: 'Logotipo', bounds: layerBounds['__logo__'] });
+      }
+      for (const layer of config.text_layers) {
+        if (layer.visible && layerBounds[layer.id]) {
+          items.push({ id: layer.id, label: layer.text, bounds: layerBounds[layer.id] });
+        }
+      }
+      if (hasCombinedLogo && config.logo_z === 'front' && layerBounds['__logo__']) {
+        items.push({ id: '__logo__', label: 'Logotipo', bounds: layerBounds['__logo__'] });
+      }
+    }
+
+    for (const imgLayer of config.image_layers) {
+      const key = `img:${imgLayer.id}`;
+      if (imgLayer.visible && imgLayer.z === 'front' && layerBounds[key]) {
+        items.push({ id: key, label: imgLayer.name, bounds: layerBounds[key] });
+      }
     }
     return items;
-  }, [isDirectEditEnabled, hasCombinedLogo, config.logo_z, config.text_layers, layerBounds]);
+  }, [
+    isDirectEditEnabled,
+    isTextDirectEditEnabled,
+    hasCombinedLogo,
+    config.logo_z,
+    config.text_layers,
+    config.image_layers,
+    layerBounds,
+  ]);
 
   return (
     <main className="flex-1 min-w-0 flex flex-col bg-[#0d0e11] overflow-y-auto lg:overflow-hidden">
@@ -753,6 +892,38 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {/* Lightweight Adaptive Preview Quality Toggle */}
+          <div
+            role="radiogroup"
+            aria-label="Calidad de vista previa"
+            title="Ajusta la ligereza de la vista previa. La exportación MP4/GIF/PNG siempre sale en HD completo."
+            className="inline-flex p-0.5 bg-[#0d0e11] rounded-md border border-white/[0.08]"
+          >
+            {(
+              [
+                { id: 'auto', label: 'Auto' },
+                { id: 'light', label: 'Ligera' },
+                { id: 'full', label: 'Fiel' },
+              ] as { id: PreviewQuality; label: string }[]
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                role="radio"
+                data-testid={`preview-quality-${opt.id}`}
+                aria-checked={previewQuality === opt.id}
+                onClick={() => onPreviewQualityChange(opt.id)}
+                className={`px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                  previewQuality === opt.id
+                    ? 'bg-[#23262f] text-[#f5f2eb]'
+                    : 'text-[#8c909c] hover:text-[#d5d2ca]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
           <button
             type="button"
             onClick={() => setShowSafeGuide((g) => !g)}
@@ -771,7 +942,7 @@ export const StagePreview: React.FC<StagePreviewProps> = ({
             type="button"
             onClick={handleSnapshotPng}
             aria-label="Guardar fotograma PNG"
-            title="Guardar fotograma actual en PNG"
+            title="Guardar fotograma actual en PNG a resolución completa"
             className="inline-flex items-center justify-center w-8 h-8 rounded-md bg-[#1a1c23] hover:bg-[#242731] border border-white/[0.08] text-[#a7abb6] hover:text-[#f5f2eb] transition-colors"
           >
             <Camera className="w-3.5 h-3.5" aria-hidden="true" />

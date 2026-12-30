@@ -213,11 +213,25 @@ export async function runBrowserExport(params: {
   projectName: string;
   logoImage: HTMLImageElement | null;
   customFontFamily: string | null;
+  bgImage?: HTMLImageElement | null;
+  textMaskImage?: HTMLImageElement | null;
+  imageAssets?: Record<string, HTMLImageElement>;
   audioTrack?: AnalyzedAudioTrack | null;
   signal: AbortSignal;
   onProgress: (p: ExportProgress) => void;
 }): Promise<ExportResult> {
-  const { format, projectName, logoImage, customFontFamily, audioTrack, signal, onProgress } = params;
+  const {
+    format,
+    projectName,
+    logoImage,
+    customFontFamily,
+    bgImage,
+    textMaskImage,
+    imageAssets,
+    audioTrack,
+    signal,
+    onProgress,
+  } = params;
   const cfg = normalizeConfig(params.config);
 
   if (cfg.source === 'logo' && !logoImage) {
@@ -252,6 +266,9 @@ export async function runBrowserExport(params: {
   const renderer = new MotionRenderer(cfg, ss.renderW, ss.renderH, {
     logoImage,
     customFontFamily,
+    bgImage: bgImage ?? null,
+    textMaskImage: textMaskImage ?? null,
+    imageAssets: imageAssets ?? {},
     audioTrack: audioTrack ?? null,
   });
 

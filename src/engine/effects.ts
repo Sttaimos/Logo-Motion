@@ -3,7 +3,7 @@
  * and periodic phase warping for Logo Motion Studio (Phase 1).
  */
 
-export type EffectFamily = 'kinetic' | 'glitch' | 'liquid' | 'typography' | 'pattern';
+export type EffectFamily = 'editorial' | 'kinetic' | 'glitch' | 'liquid' | 'typography' | 'pattern';
 export type EffectStage = 'phase' | 'style' | 'compose' | 'post';
 
 export type EffectType =
@@ -44,7 +44,17 @@ export type EffectType =
   | 'grid_repeat'
   | 'infinite_zoom'
   | 'kaleidoscope'
-  | 'text_orbit';
+  | 'text_orbit'
+  // F. Editorial & Luxury Print (Phase 7)
+  | 'metallic_foil'
+  | 'letterpress_emboss'
+  | 'studio_shadow'
+  | 'curtain_reveal'
+  | 'paper_grain'
+  | 'editorial_frame'
+  | 'editorial_grid'
+  | 'tilt_shift'
+  | 'editorial_duotone';
 
 export interface EffectLayer {
   id: string;
@@ -69,9 +79,10 @@ export interface EffectDefinition {
   };
 }
 
-export const MAX_EFFECT_LAYERS = 8;
+export const MAX_EFFECT_LAYERS = 12;
 
 export const EFFECT_FAMILIES: { id: EffectFamily; label: string }[] = [
+  { id: 'editorial', label: 'Editorial' },
   { id: 'kinetic', label: 'Cinético' },
   { id: 'glitch', label: 'Glitch / Óptico' },
   { id: 'liquid', label: 'Líquido / Material' },
@@ -385,6 +396,89 @@ export const EFFECT_CATALOG: EffectDefinition[] = [
     description: 'Satélites orbitando en perspectiva alrededor del centro.',
     paramLabel: 'Órbitas',
     defaults: { intensity: 75, speed: 1, param: 55 },
+  },
+
+  // F. Editorial & Luxury Print
+  {
+    type: 'metallic_foil',
+    name: 'Foil Oro / Plata',
+    family: 'editorial',
+    stage: 'style',
+    description: 'Estampado metálico en caliente (oro, champagne o plata) con destello editorial.',
+    paramLabel: 'Tono (Oro→Plata)',
+    defaults: { intensity: 82, speed: 1, param: 25 },
+  },
+  {
+    type: 'letterpress_emboss',
+    name: 'Relieve Letterpress',
+    family: 'editorial',
+    stage: 'style',
+    description: 'Bisel táctil de impresión en seco con luz y sombra de alta precisión.',
+    paramLabel: 'Profundidad',
+    defaults: { intensity: 70, speed: 1, param: 45 },
+  },
+  {
+    type: 'studio_shadow',
+    name: 'Sombra de Estudio',
+    family: 'editorial',
+    stage: 'compose',
+    description: 'Sombra direccional suave de galería fotográfica con respiración sutil.',
+    paramLabel: 'Ángulo / Caída',
+    defaults: { intensity: 65, speed: 1, param: 40 },
+  },
+  {
+    type: 'curtain_reveal',
+    name: 'Máscara Cortina',
+    family: 'editorial',
+    stage: 'compose',
+    description: 'Revelado arquitectónico en bandas editoriales en bucle perfecto.',
+    paramLabel: 'Bandas',
+    defaults: { intensity: 72, speed: 1, param: 48 },
+  },
+  {
+    type: 'paper_grain',
+    name: 'Papel Algodón',
+    family: 'editorial',
+    stage: 'post',
+    description: 'Textura orgánica de papel fino de archivo y grano litográfico ligero.',
+    paramLabel: 'Fibra / Calidez',
+    defaults: { intensity: 48, speed: 1, param: 55 },
+  },
+  {
+    type: 'editorial_frame',
+    name: 'Folio y Marcas de Corte',
+    family: 'editorial',
+    stage: 'post',
+    description: 'Marco hairline de revista con marcas de registro en las cuatro esquinas.',
+    paramLabel: 'Margen',
+    defaults: { intensity: 75, speed: 1, param: 42 },
+  },
+  {
+    type: 'editorial_grid',
+    name: 'Retícula Suiza',
+    family: 'editorial',
+    stage: 'post',
+    description: 'Líneas guía tipográficas suizas con cruces de registro sutiles.',
+    paramLabel: 'Columnas',
+    defaults: { intensity: 52, speed: 1, param: 50 },
+  },
+  {
+    type: 'tilt_shift',
+    name: 'Tilt-Shift Óptico',
+    family: 'editorial',
+    stage: 'post',
+    description: 'Enfoque selectivo tipo lente de moda con banda central nítida.',
+    paramLabel: 'Zona nítida',
+    defaults: { intensity: 68, speed: 1, param: 45 },
+  },
+  {
+    type: 'editorial_duotone',
+    name: 'Duotono Editorial',
+    family: 'editorial',
+    stage: 'post',
+    description: 'Mapeo tonal de dos tintas de imprenta (sombras profundas + luces de papel).',
+    paramLabel: 'Paleta de tintas',
+    defaults: { intensity: 76, speed: 1, param: 30 },
   },
 ];
 

@@ -12,6 +12,14 @@ import {
 } from './engine/config';
 import { ExportProgress, ExportResult, runStudioExport } from './engine/exporter';
 import { AnalyzedAudioTrack, analyzePcmToEnvelope } from './engine/audioEngine';
+import {
+  MAX_IMAGE_LAYERS,
+  PreviewQuality,
+  addImageLayer,
+  createImageLayer,
+  duplicateImageLayer,
+  removeImageLayer,
+} from './engine/editorialMedia';
 import { TopBar } from './components/TopBar';
 import { LeftSourcePanel } from './components/LeftSourcePanel';
 import { StagePreview } from './components/StagePreview';
@@ -61,6 +69,31 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
   });
 }
 
+/**
+ * Downscales large uploaded photos once to ≤1280px for feather-light real-time preview
+ * while preserving the original full-resolution HTMLImageElement for MP4/GIF/PNG export.
+ */
+function createPreviewMipmap(
+  img: HTMLImageElement,
+  maxDim = 1280
+): HTMLImageElement | HTMLCanvasElement {
+  const nw = img.naturalWidth || img.width;
+  const nh = img.naturalHeight || img.height;
+  if (Math.max(nw, nh) <= maxDim) return img;
+  const ratio = maxDim / Math.max(nw, nh);
+  const cw = Math.max(2, Math.round(nw * ratio));
+  const ch = Math.max(2, Math.round(nh * ratio));
+  const canvas = document.createElement('canvas');
+  canvas.width = cw;
+  canvas.height = ch;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return img;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, cw, ch);
+  return canvas;
+}
+
 interface Notice {
   kind: 'info' | 'error';
   message: string;
@@ -106,6 +139,28 @@ export default function App() {
   const [logoDataUrl, setLogoDataUrl] = useState<string | null>(null);
   const [logoFileName, setLogoFileName] = useState<string>('');
 
+  const [bgImage, setBgImage] = useState<HTMLImageElement | null>(null);
+  const [bgPreviewImage, setBgPreviewImage] = useState<HTMLImageElement | HTMLCanvasElement | null>(
+    null
+  );
+  const [bgImageDataUrl, setBgImageDataUrl] = useState<string | null>(null);
+  const [bgImageName, setBgImageName] = useState<string>('');
+
+  const [textMaskImage, setTextMaskImage] = useState<HTMLImageElement | null>(null);
+  const [textMaskPreviewImage, setTextMaskPreviewImage] = useState<
+    HTMLImageElement | HTMLCanvasElement | null
+  >(null);
+  const [textMaskDataUrl, setTextMaskDataUrl] = useState<string | null>(null);
+  const [textMaskName, setTextMaskName] = useState<string>('');
+
+  const [imageAssets, setImageAssets] = useState<Record<string, HTMLImageElement>>({});
+  const [imagePreviewAssets, setImagePreviewAssets] = useState<
+    Record<string, HTMLImageElement | HTMLCanvasElement>
+  >({});
+  const [imageLayerDataUrls, setImageLayerDataUrls] = useState<Record<string, string>>({});
+
+  const [previewQuality, setPreviewQuality] = useState<PreviewQuality>('auto');
+
   const [customFontFamily, setCustomFontFamily] = useState<string | null>(null);
   const [customFontDataUrl, setCustomFontDataUrl] = useState<string | null>(null);
   const [fontVersion, setFontVersion] = useState(0);
@@ -128,6 +183,8 @@ export default function App() {
   const [notice, setNotice] = useState<Notice | null>(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const configRef = useRef(config);
+  configRef.current = config;
 
   // Check server FFmpeg capability once at boot
   useEffect(() => {
@@ -193,12 +250,24 @@ export default function App() {
     };
   }, []);
 
-  // Persist lightweight draft config in localStorage
+  // Persist lightweight draft config in localStorage (omit transient uploaded media assets)
   useEffect(() => {
     try {
+      const safeMaskSource =
+        config.text_mask_source === 'custom' || config.text_mask_source === 'bg_image'
+          ? 'none'
+          : config.text_mask_source;
       localStorage.setItem(
         STORAGE_KEY,
-        JSON.stringify({ projectName, config: { ...config, useCustomFont: false } })
+        JSON.stringify({
+          projectName,
+          config: {
+            ...config,
+            useCustomFont: false,
+            image_layers: [],
+            text_mask_source: safeMaskSource,
+          },
+        })
       );
     } catch {
       // ignore quota errors
@@ -243,6 +312,16 @@ export default function App() {
       halation: 0,
       color_grade: 'none',
       audio_mode: 'off',
+      text_mask_source: 'none',
+      text_mask_mode: DEFAULT_CONFIG.text_mask_mode,
+      text_mask_fit: DEFAULT_CONFIG.text_mask_fit,
+      text_mask_scale: DEFAULT_CONFIG.text_mask_scale,
+      text_mask_x: DEFAULT_CONFIG.text_mask_x,
+      text_mask_y: DEFAULT_CONFIG.text_mask_y,
+      text_mask_rotation: DEFAULT_CONFIG.text_mask_rotation,
+      text_mask_opacity: DEFAULT_CONFIG.text_mask_opacity,
+      text_mask_motion: DEFAULT_CONFIG.text_mask_motion,
+      text_mask_matte_color: DEFAULT_CONFIG.text_mask_matte_color,
       ...preset.patch,
       text_layers: presetLayers ?? (isCalligramPreset ? [] : prev.text_layers),
       effects: (preset.patch.effects ?? []).map((layer) => ({ ...layer })),
@@ -332,6 +411,187 @@ export default function App() {
     setLogoFileName('');
     setConfig((prev) => ({ ...prev, logo_overlay_enabled: false }));
     setSelectedLayerId((cur) => (cur === '__logo__' ? null : cur));
+    setExportResult(null);
+  }, []);
+
+  const handleUploadBgImage = useCallback(async (file: File) => {
+    setNotice(null);
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setNotice({ kind: 'error', message: 'La imagen de fondo supera el límite de 20 MB.' });
+      return;
+    }
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setNotice({ kind: 'error', message: 'Formato no compatible. Usa PNG, JPEG o WebP.' });
+      return;
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const img = await loadImageElement(dataUrl);
+      if (img.naturalWidth * img.naturalHeight > 24_000_000) {
+        throw new Error('La imagen supera el máximo de 24 megapíxeles.');
+      }
+      setBgImage(img);
+      setBgPreviewImage(createPreviewMipmap(img, 1280));
+      setBgImageDataUrl(dataUrl);
+      setBgImageName(file.name);
+      setExportResult(null);
+      setNotice({ kind: 'info', message: `Fondo "${file.name}" cargado (HD intacto al exportar).` });
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'No se pudo cargar la imagen de fondo.',
+      });
+    }
+  }, []);
+
+  const handleClearBgImage = useCallback(() => {
+    setBgImage(null);
+    setBgPreviewImage(null);
+    setBgImageDataUrl(null);
+    setBgImageName('');
+    setExportResult(null);
+  }, []);
+
+  const handleUploadTextMaskImage = useCallback(async (file: File) => {
+    setNotice(null);
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setNotice({ kind: 'error', message: 'La imagen de máscara supera el límite de 20 MB.' });
+      return;
+    }
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setNotice({ kind: 'error', message: 'Formato no compatible. Usa PNG, JPEG o WebP.' });
+      return;
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const img = await loadImageElement(dataUrl);
+      if (img.naturalWidth * img.naturalHeight > 24_000_000) {
+        throw new Error('La imagen supera el máximo de 24 megapíxeles.');
+      }
+      setTextMaskImage(img);
+      setTextMaskPreviewImage(createPreviewMipmap(img, 1280));
+      setTextMaskDataUrl(dataUrl);
+      setTextMaskName(file.name);
+      setConfig((prev) => ({
+        ...prev,
+        text_mask_source: 'custom',
+        fill_min: Math.max(prev.fill_min, 85),
+        fill_max: 100,
+      }));
+      setExportResult(null);
+      setNotice({
+        kind: 'info',
+        message: `Máscara "${file.name}" aplicada dentro del texto (HD intacto al exportar).`,
+      });
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'No se pudo cargar la imagen de máscara.',
+      });
+    }
+  }, []);
+
+  const handleClearTextMaskImage = useCallback(() => {
+    setTextMaskImage(null);
+    setTextMaskPreviewImage(null);
+    setTextMaskDataUrl(null);
+    setTextMaskName('');
+    setConfig((prev) =>
+      prev.text_mask_source === 'custom' ? { ...prev, text_mask_source: 'none' } : prev
+    );
+    setExportResult(null);
+  }, []);
+
+  const handleUploadImageLayer = useCallback(async (file: File) => {
+    setNotice(null);
+    if (configRef.current.image_layers.length >= MAX_IMAGE_LAYERS) {
+      setNotice({
+        kind: 'error',
+        message: `Límite de ${MAX_IMAGE_LAYERS} imágenes en lienzo alcanzado.`,
+      });
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setNotice({ kind: 'error', message: 'La imagen supera el límite de 20 MB.' });
+      return;
+    }
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setNotice({ kind: 'error', message: 'Formato no compatible. Usa PNG, JPEG o WebP.' });
+      return;
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const img = await loadImageElement(dataUrl);
+      if (img.naturalWidth * img.naturalHeight > 24_000_000) {
+        throw new Error('La imagen supera el máximo de 24 megapíxeles.');
+      }
+      if (configRef.current.image_layers.length >= MAX_IMAGE_LAYERS) {
+        setNotice({
+          kind: 'error',
+          message: `Límite de ${MAX_IMAGE_LAYERS} imágenes en lienzo alcanzado.`,
+        });
+        return;
+      }
+      const cleanName = file.name.replace(/\.[^.]+$/, '').slice(0, 32) || 'Imagen';
+      const newLayer = createImageLayer(cleanName, {
+        x: 50,
+        y: 50,
+        scale: 38,
+        z: 'front',
+      });
+      const mip = createPreviewMipmap(img, 1280);
+
+      setImageAssets((prev) => ({ ...prev, [newLayer.id]: img }));
+      setImagePreviewAssets((prev) => ({ ...prev, [newLayer.id]: mip }));
+      setImageLayerDataUrls((prev) => ({ ...prev, [newLayer.id]: dataUrl }));
+      setConfig((prev) => ({
+        ...prev,
+        image_layers: addImageLayer(prev.image_layers, newLayer),
+      }));
+      setSelectedLayerId(`img:${newLayer.id}`);
+      setExportResult(null);
+      setNotice({ kind: 'info', message: `Imagen "${cleanName}" añadida al lienzo.` });
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'No se pudo cargar la imagen.',
+      });
+    }
+  }, []);
+
+  const handleDuplicateImageLayer = useCallback((id: string) => {
+    const res = duplicateImageLayer(configRef.current.image_layers, id);
+    if (!res.createdId) return;
+    const cid = res.createdId;
+    setImageAssets((prev) => (prev[id] ? { ...prev, [cid]: prev[id] } : prev));
+    setImagePreviewAssets((prev) => (prev[id] ? { ...prev, [cid]: prev[id] } : prev));
+    setImageLayerDataUrls((prev) => (prev[id] ? { ...prev, [cid]: prev[id] } : prev));
+    setConfig((prev) => ({ ...prev, image_layers: res.layers }));
+    setSelectedLayerId(`img:${cid}`);
+    setExportResult(null);
+  }, []);
+
+  const handleRemoveImageLayer = useCallback((id: string) => {
+    setConfig((prev) => ({
+      ...prev,
+      image_layers: removeImageLayer(prev.image_layers, id),
+    }));
+    setImageAssets((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setImagePreviewAssets((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setImageLayerDataUrls((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setSelectedLayerId((cur) => (cur === `img:${id}` ? null : cur));
     setExportResult(null);
   }, []);
 
@@ -439,6 +699,12 @@ export default function App() {
   const handleSaveProject = useCallback(() => {
     try {
       const validCfg = normalizeConfig(config);
+      const savedImageLayerAssets: Record<string, string> = {};
+      for (const layer of validCfg.image_layers) {
+        if (imageLayerDataUrls[layer.id]) {
+          savedImageLayerAssets[layer.id] = imageLayerDataUrls[layer.id];
+        }
+      }
       const json = serializeProject({
         schema: 1,
         name: projectName.trim() || 'Visual Escenario',
@@ -447,6 +713,15 @@ export default function App() {
           ...(logoDataUrl ? { logoDataUrl, logoName: logoFileName || 'logo.png' } : {}),
           ...(customFontDataUrl
             ? { fontDataUrl: customFontDataUrl, fontName: validCfg.customFontLabel || 'custom.ttf' }
+            : {}),
+          ...(bgImageDataUrl
+            ? { bgImageDataUrl, bgImageName: bgImageName || 'fondo.png' }
+            : {}),
+          ...(textMaskDataUrl
+            ? { textMaskDataUrl, textMaskName: textMaskName || 'mascara.png' }
+            : {}),
+          ...(Object.keys(savedImageLayerAssets).length > 0
+            ? { imageLayerAssets: savedImageLayerAssets }
             : {}),
         },
       });
@@ -469,7 +744,18 @@ export default function App() {
         message: err instanceof Error ? err.message : 'No se pudo guardar el proyecto.',
       });
     }
-  }, [config, projectName, logoDataUrl, logoFileName, customFontDataUrl]);
+  }, [
+    config,
+    projectName,
+    logoDataUrl,
+    logoFileName,
+    customFontDataUrl,
+    bgImageDataUrl,
+    bgImageName,
+    textMaskDataUrl,
+    textMaskName,
+    imageLayerDataUrls,
+  ]);
 
   const handleOpenProjectFile = useCallback(async (file: File) => {
     setNotice(null);
@@ -481,6 +767,28 @@ export default function App() {
       let nextLogoImg: HTMLImageElement | null = null;
       if (project.assets.logoDataUrl) {
         nextLogoImg = await loadImageElement(project.assets.logoDataUrl);
+      }
+
+      let nextBgImg: HTMLImageElement | null = null;
+      if (project.assets.bgImageDataUrl) {
+        nextBgImg = await loadImageElement(project.assets.bgImageDataUrl);
+      }
+
+      let nextTextMaskImg: HTMLImageElement | null = null;
+      if (project.assets.textMaskDataUrl) {
+        nextTextMaskImg = await loadImageElement(project.assets.textMaskDataUrl);
+      }
+
+      const nextImgAssets: Record<string, HTMLImageElement> = {};
+      const nextImgPreviewAssets: Record<string, HTMLImageElement | HTMLCanvasElement> = {};
+      const nextImgDataUrls: Record<string, string> = {};
+      if (project.assets.imageLayerAssets) {
+        for (const [id, dataUrl] of Object.entries(project.assets.imageLayerAssets)) {
+          const decoded = await loadImageElement(dataUrl);
+          nextImgAssets[id] = decoded;
+          nextImgPreviewAssets[id] = createPreviewMipmap(decoded, 1280);
+          nextImgDataUrls[id] = dataUrl;
+        }
       }
 
       let nextFontFamily: string | null = null;
@@ -497,6 +805,17 @@ export default function App() {
       setLogoImage(nextLogoImg);
       setLogoDataUrl(project.assets.logoDataUrl ?? null);
       setLogoFileName(project.assets.logoName ?? '');
+      setBgImage(nextBgImg);
+      setBgPreviewImage(nextBgImg ? createPreviewMipmap(nextBgImg, 1280) : null);
+      setBgImageDataUrl(project.assets.bgImageDataUrl ?? null);
+      setBgImageName(project.assets.bgImageName ?? '');
+      setTextMaskImage(nextTextMaskImg);
+      setTextMaskPreviewImage(nextTextMaskImg ? createPreviewMipmap(nextTextMaskImg, 1280) : null);
+      setTextMaskDataUrl(project.assets.textMaskDataUrl ?? null);
+      setTextMaskName(project.assets.textMaskName ?? '');
+      setImageAssets(nextImgAssets);
+      setImagePreviewAssets(nextImgPreviewAssets);
+      setImageLayerDataUrls(nextImgDataUrls);
       setCustomFontFamily(nextFontFamily);
       setCustomFontDataUrl(project.assets.fontDataUrl ?? null);
       setConfig({
@@ -538,6 +857,9 @@ export default function App() {
         format: exportFormat,
         projectName,
         logoImage,
+        bgImage,
+        textMaskImage,
+        imageAssets,
         customFontFamily,
         audioTrack,
         audioFile,
@@ -563,6 +885,9 @@ export default function App() {
     exportFormat,
     projectName,
     logoImage,
+    bgImage,
+    textMaskImage,
+    imageAssets,
     customFontFamily,
     audioTrack,
     audioFile,
@@ -620,11 +945,15 @@ export default function App() {
           selectedLayerId={selectedLayerId}
           logoPreviewUrl={logoDataUrl}
           logoFileName={logoFileName}
+          imageLayerPreviews={imageLayerDataUrls}
           onSelectLayer={setSelectedLayerId}
           onPatchConfig={handlePatchConfig}
           onApplyPreset={handleApplyPreset}
           onUploadLogo={handleUploadLogo}
           onClearLogo={handleClearLogo}
+          onUploadImageLayer={handleUploadImageLayer}
+          onDuplicateImageLayer={handleDuplicateImageLayer}
+          onRemoveImageLayer={handleRemoveImageLayer}
           onUploadFont={handleUploadFont}
           onClearCustomFont={handleClearCustomFont}
           onOpenFontStudio={() => setIsFontStudioOpen(true)}
@@ -633,6 +962,14 @@ export default function App() {
         <StagePreview
           config={config}
           logoImage={logoImage}
+          bgImage={bgImage}
+          bgPreviewImage={bgPreviewImage}
+          textMaskImage={textMaskImage}
+          textMaskPreviewImage={textMaskPreviewImage}
+          imageAssets={imageAssets}
+          imagePreviewAssets={imagePreviewAssets}
+          previewQuality={previewQuality}
+          onPreviewQualityChange={setPreviewQuality}
           customFontFamily={customFontFamily}
           audioTrack={audioTrack}
           audioUrl={audioUrl}
@@ -661,6 +998,10 @@ export default function App() {
           config={config}
           selectedLayerId={selectedLayerId}
           hasCombinedLogo={Boolean(logoDataUrl && config.logo_overlay_enabled)}
+          bgImagePreviewUrl={bgImageDataUrl}
+          bgImageName={bgImageName}
+          textMaskPreviewUrl={textMaskDataUrl}
+          textMaskName={textMaskName}
           audioTrack={audioTrack}
           audioFileName={audioFileName}
           audioBusy={audioBusy}
@@ -668,6 +1009,10 @@ export default function App() {
           onSelectLayer={setSelectedLayerId}
           onPatchConfig={handlePatchConfig}
           onResetInspector={handleResetInspector}
+          onUploadBgImage={handleUploadBgImage}
+          onClearBgImage={handleClearBgImage}
+          onUploadTextMaskImage={handleUploadTextMaskImage}
+          onClearTextMaskImage={handleClearTextMaskImage}
           onUploadAudio={handleUploadAudio}
           onClearAudio={handleClearAudio}
           onToggleAudioMute={() => setAudioMuted((m) => !m)}

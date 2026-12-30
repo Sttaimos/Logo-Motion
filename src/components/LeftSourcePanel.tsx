@@ -32,6 +32,15 @@ import {
   updateTextLayer,
 } from '../engine/layers';
 import { TYPO_SHAPES, TypoFillMode, TypoShape } from '../engine/typoArt';
+import {
+  IMAGE_BLEND_OPTIONS,
+  IMAGE_MASK_OPTIONS,
+  ImageBlendMode,
+  ImageMaskShape,
+  MAX_IMAGE_LAYERS,
+  reorderImageLayer,
+  updateImageLayer,
+} from '../engine/editorialMedia';
 
 interface LeftSourcePanelProps {
   config: StudioConfig;
@@ -39,11 +48,15 @@ interface LeftSourcePanelProps {
   selectedLayerId: string | null;
   logoPreviewUrl: string | null;
   logoFileName: string;
+  imageLayerPreviews: Record<string, string>;
   onSelectLayer: (id: string | null) => void;
   onPatchConfig: (patch: Partial<StudioConfig>) => void;
   onApplyPreset: (preset: StudioPreset) => void;
   onUploadLogo: (file: File) => void;
   onClearLogo: () => void;
+  onUploadImageLayer: (file: File) => void;
+  onDuplicateImageLayer: (id: string) => void;
+  onRemoveImageLayer: (id: string) => void;
   onUploadFont: (file: File) => void;
   onClearCustomFont: () => void;
   onOpenFontStudio: () => void;
@@ -57,6 +70,7 @@ const TYPO_FILL_MODES: { id: TypoFillMode; label: string }[] = [
 
 const PRESET_CATEGORIES: { id: PresetCategory; label: string }[] = [
   { id: 'all', label: 'Todos' },
+  { id: 'editorial', label: 'Editorial' },
   { id: '3d', label: '3D' },
   { id: 'classic', label: 'Clásico' },
   { id: 'kinetic', label: 'Cinético' },
@@ -83,17 +97,22 @@ export const LeftSourcePanel: React.FC<LeftSourcePanelProps> = ({
   selectedLayerId,
   logoPreviewUrl,
   logoFileName,
+  imageLayerPreviews,
   onSelectLayer,
   onPatchConfig,
   onApplyPreset,
   onUploadLogo,
   onClearLogo,
+  onUploadImageLayer,
+  onDuplicateImageLayer,
+  onRemoveImageLayer,
   onUploadFont,
   onClearCustomFont,
   onOpenFontStudio,
 }) => {
   const asideRef = useRef<HTMLElement>(null);
   const logoInputRef = useRef<HTMLInputElement>(null);
+  const imageLayerInputRef = useRef<HTMLInputElement>(null);
   const fontInputRef = useRef<HTMLInputElement>(null);
   const [presetCategory, setPresetCategory] = useState<PresetCategory>('all');
 
@@ -101,6 +120,9 @@ export const LeftSourcePanel: React.FC<LeftSourcePanelProps> = ({
   const isMultiLayer = config.text_layers.length > 0;
   const selectedTextLayer = isMultiLayer
     ? config.text_layers.find((l) => l.id === selectedLayerId) ?? null
+    : null;
+  const selectedImageLayer = selectedLayerId?.startsWith('img:')
+    ? config.image_layers.find((l) => `img:${l.id}` === selectedLayerId) ?? null
     : null;
   const hasCombinedLogo = Boolean(logoPreviewUrl && config.logo_overlay_enabled);
 
@@ -1231,6 +1253,434 @@ export const LeftSourcePanel: React.FC<LeftSourcePanelProps> = ({
         )}
       </div>
 
+      {/* Manipulable Canvas Image Layers */}
+      <div className="p-4 border-b border-white/[0.08] space-y-2.5" data-testid="image-layers-section">
+        <input
+          ref={imageLayerInputRef}
+          type="file"
+          data-testid="image-layer-file-input"
+          accept="image/png,image/jpeg,image/webp"
+          aria-label="Añadir imagen manipulable al lienzo"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) onUploadImageLayer(file);
+            e.target.value = '';
+          }}
+        />
+
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-baseline gap-1.5">
+            <h2 className="text-xs font-medium text-[#969aa6]">Imágenes en lienzo</h2>
+            <span
+              data-testid="image-layers-count"
+              className="text-[11px] font-mono tabular-nums text-[#6d717d]"
+            >
+              {config.image_layers.length}/{MAX_IMAGE_LAYERS}
+            </span>
+          </div>
+          <button
+            type="button"
+            data-testid="add-image-layer-btn"
+            disabled={config.image_layers.length >= MAX_IMAGE_LAYERS}
+            onClick={() => imageLayerInputRef.current?.click()}
+            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#f0b45d] bg-[#e59938]/12 hover:bg-[#e59938]/20 border border-[#e59938]/30 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap"
+          >
+            <Plus className="w-3 h-3" aria-hidden="true" />
+            <span>Añadir</span>
+          </button>
+        </div>
+
+        {config.image_layers.length > 0 ? (
+          <>
+            <div
+              className="space-y-1 max-h-36 overflow-y-auto studio-scroll pr-0.5"
+              role="list"
+              aria-label="Capas de imagen en lienzo"
+            >
+              {config.image_layers.map((layer, idx) => {
+                const layerKey = `img:${layer.id}`;
+                const isSelected = selectedLayerId === layerKey;
+                const thumbUrl = imageLayerPreviews[layer.id];
+                return (
+                  <div
+                    key={layer.id}
+                    role="listitem"
+                    data-testid={`image-layer-row-${layer.id}`}
+                    className={`flex items-center gap-1 px-1.5 py-1.5 rounded-lg border transition-colors ${
+                      isSelected
+                        ? 'bg-[#1e2028] border-[#e59938]/60'
+                        : 'bg-[#0e0f13] border-white/[0.06] hover:border-white/[0.15]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onPatchConfig({
+                          image_layers: updateImageLayer(config.image_layers, layer.id, {
+                            visible: !layer.visible,
+                          }),
+                        })
+                      }
+                      aria-label={layer.visible ? `Ocultar ${layer.name}` : `Mostrar ${layer.name}`}
+                      className={`p-1 rounded transition-colors shrink-0 ${
+                        layer.visible ? 'text-[#c8c4bc] hover:text-white' : 'text-[#5b5f6b]'
+                      }`}
+                    >
+                      {layer.visible ? (
+                        <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                      ) : (
+                        <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onSelectLayer(layerKey)}
+                      className="flex-1 min-w-0 text-left flex items-center gap-1.5 py-0.5"
+                    >
+                      <div className="w-5 h-5 rounded-[3px] bg-[#181a22] border border-white/10 overflow-hidden flex items-center justify-center shrink-0">
+                        {thumbUrl ? (
+                          <img
+                            src={thumbUrl}
+                            alt=""
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <ImageIcon className="w-3 h-3 text-[#7f838f]" aria-hidden="true" />
+                        )}
+                      </div>
+                      <span
+                        className={`text-xs truncate ${
+                          layer.visible ? 'text-[#f5f2eb] font-medium' : 'text-[#6d717d] line-through'
+                        }`}
+                      >
+                        {layer.name}
+                      </span>
+                      {layer.z === 'clip_text' && (
+                        <span className="text-[9px] font-medium text-[#e59938] bg-[#e59938]/12 border border-[#e59938]/30 px-1 py-0.25 rounded shrink-0">
+                          En texto
+                        </span>
+                      )}
+                    </button>
+
+                    <div className="flex items-center shrink-0">
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() =>
+                          onPatchConfig({
+                            image_layers: reorderImageLayer(config.image_layers, layer.id, -1),
+                          })
+                        }
+                        aria-label={`Subir imagen ${layer.name}`}
+                        className="p-0.5 text-[#8c909c] hover:text-[#f5f2eb] disabled:opacity-25"
+                      >
+                        <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === config.image_layers.length - 1}
+                        onClick={() =>
+                          onPatchConfig({
+                            image_layers: reorderImageLayer(config.image_layers, layer.id, 1),
+                          })
+                        }
+                        aria-label={`Bajar imagen ${layer.name}`}
+                        className="p-0.5 text-[#8c909c] hover:text-[#f5f2eb] disabled:opacity-25"
+                      >
+                        <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={config.image_layers.length >= MAX_IMAGE_LAYERS}
+                        onClick={() => onDuplicateImageLayer(layer.id)}
+                        aria-label={`Duplicar imagen ${layer.name}`}
+                        className="p-0.5 text-[#8c909c] hover:text-[#f5f2eb] disabled:opacity-25"
+                      >
+                        <Copy className="w-3 h-3" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onRemoveImageLayer(layer.id)}
+                        aria-label={`Eliminar imagen ${layer.name}`}
+                        className="p-0.5 text-[#8c909c] hover:text-red-400"
+                      >
+                        <Trash2 className="w-3 h-3" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {selectedImageLayer && (
+              <div
+                data-testid="selected-image-layer-inspector"
+                className="rounded-lg border border-white/[0.08] bg-[#101115] p-2.5 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-[#e59938] truncate">
+                    {selectedImageLayer.name}
+                  </span>
+                  <span className="text-[10px] font-mono tabular-nums text-[#8c909c] shrink-0">
+                    X {Math.round(selectedImageLayer.x)}% · Y {Math.round(selectedImageLayer.y)}%
+                  </span>
+                </div>
+
+                {/* Z-order & Text Clipping Mask toggle */}
+                <div
+                  role="radiogroup"
+                  aria-label="Plano de imagen"
+                  className="grid grid-cols-3 gap-0.5 p-0.5 bg-[#0d0e11] rounded-md border border-white/[0.06]"
+                >
+                  {(
+                    [
+                      { id: 'back', label: 'Detrás' },
+                      { id: 'clip_text', label: 'En texto' },
+                      { id: 'front', label: 'Al frente' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      data-testid={`img-z-${opt.id}`}
+                      aria-checked={selectedImageLayer.z === opt.id}
+                      onClick={() =>
+                        onPatchConfig({
+                          image_layers: updateImageLayer(
+                            config.image_layers,
+                            selectedImageLayer.id,
+                            { z: opt.id }
+                          ),
+                          ...(opt.id === 'clip_text' && config.fill_min < 80
+                            ? { fill_min: 100, fill_max: 100 }
+                            : {}),
+                        })
+                      }
+                      className={`py-1 text-[10px] font-medium rounded transition-colors whitespace-nowrap ${
+                        selectedImageLayer.z === opt.id
+                          ? opt.id === 'clip_text'
+                            ? 'bg-[#e59938]/25 text-[#f7c57c]'
+                            : 'bg-[#23262f] text-[#f5f2eb]'
+                          : 'text-[#8c909c] hover:text-[#d5d2ca]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Mask & Blend */}
+                <div className="grid grid-cols-2 gap-1.5">
+                  <div>
+                    <label htmlFor="img-mask-select" className="block text-[10px] text-[#969aa6] mb-1">
+                      Máscara
+                    </label>
+                    <select
+                      id="img-mask-select"
+                      data-testid="img-mask-select"
+                      value={selectedImageLayer.mask}
+                      onChange={(e) =>
+                        onPatchConfig({
+                          image_layers: updateImageLayer(
+                            config.image_layers,
+                            selectedImageLayer.id,
+                            { mask: e.target.value as ImageMaskShape }
+                          ),
+                        })
+                      }
+                      className="w-full rounded-md bg-[#0d0e11] border border-white/[0.09] px-2 py-1 text-[11px] text-[#f5f2eb]"
+                    >
+                      {IMAGE_MASK_OPTIONS.map((m) => (
+                        <option key={m.id} value={m.id} className="bg-[#141519]">
+                          {m.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="img-blend-select" className="block text-[10px] text-[#969aa6] mb-1">
+                      Fusión
+                    </label>
+                    <select
+                      id="img-blend-select"
+                      value={selectedImageLayer.blend}
+                      onChange={(e) =>
+                        onPatchConfig({
+                          image_layers: updateImageLayer(
+                            config.image_layers,
+                            selectedImageLayer.id,
+                            { blend: e.target.value as ImageBlendMode }
+                          ),
+                        })
+                      }
+                      className="w-full rounded-md bg-[#0d0e11] border border-white/[0.09] px-2 py-1 text-[11px] text-[#f5f2eb]"
+                    >
+                      {IMAGE_BLEND_OPTIONS.map((b) => (
+                        <option key={b.id} value={b.id} className="bg-[#141519]">
+                          {b.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {/* Sliders */}
+                <div className="space-y-2">
+                  <div>
+                    <div className="flex justify-between text-[10px] text-[#969aa6] mb-0.5">
+                      <label htmlFor="img-scale-slider">Tamaño</label>
+                      <span className="font-mono tabular-nums text-[#f5f2eb]">
+                        {selectedImageLayer.scale}%
+                      </span>
+                    </div>
+                    <input
+                      id="img-scale-slider"
+                      type="range"
+                      min={6}
+                      max={140}
+                      step={1}
+                      value={selectedImageLayer.scale}
+                      onChange={(e) =>
+                        onPatchConfig({
+                          image_layers: updateImageLayer(
+                            config.image_layers,
+                            selectedImageLayer.id,
+                            { scale: Number(e.target.value) }
+                          ),
+                        })
+                      }
+                      className="w-full"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <div className="flex justify-between text-[10px] text-[#969aa6] mb-0.5">
+                        <label htmlFor="img-rot-slider">Rotación</label>
+                        <span className="font-mono tabular-nums text-[#d5d2ca]">
+                          {selectedImageLayer.rotation}°
+                        </span>
+                      </div>
+                      <input
+                        id="img-rot-slider"
+                        type="range"
+                        min={-180}
+                        max={180}
+                        step={1}
+                        value={selectedImageLayer.rotation}
+                        onChange={(e) =>
+                          onPatchConfig({
+                            image_layers: updateImageLayer(
+                              config.image_layers,
+                              selectedImageLayer.id,
+                              { rotation: Number(e.target.value) }
+                            ),
+                          })
+                        }
+                        className="w-full"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex justify-between text-[10px] text-[#969aa6] mb-0.5">
+                        <label htmlFor="img-opacity-slider">Opacidad</label>
+                        <span className="font-mono tabular-nums text-[#d5d2ca]">
+                          {selectedImageLayer.opacity}%
+                        </span>
+                      </div>
+                      <input
+                        id="img-opacity-slider"
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={selectedImageLayer.opacity}
+                        onChange={(e) =>
+                          onPatchConfig({
+                            image_layers: updateImageLayer(
+                              config.image_layers,
+                              selectedImageLayer.id,
+                              { opacity: Number(e.target.value) }
+                            ),
+                          })
+                        }
+                        className="w-full"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between text-[10px] text-[#969aa6] mb-0.5">
+                      <label htmlFor="img-motion-slider">Movimiento sutil (loop)</label>
+                      <span className="font-mono tabular-nums text-[#d5d2ca]">
+                        {selectedImageLayer.motion}%
+                      </span>
+                    </div>
+                    <input
+                      id="img-motion-slider"
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={selectedImageLayer.motion}
+                      onChange={(e) =>
+                        onPatchConfig({
+                          image_layers: updateImageLayer(
+                            config.image_layers,
+                            selectedImageLayer.id,
+                            { motion: Number(e.target.value) }
+                          ),
+                        })
+                      }
+                      className="w-full"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onPatchConfig({
+                        image_layers: updateImageLayer(
+                          config.image_layers,
+                          selectedImageLayer.id,
+                          { x: 50, y: 50 }
+                        ),
+                      })
+                    }
+                    className="py-1 px-2 text-[10px] font-medium text-[#c8c4bc] bg-[#1a1c23] hover:bg-[#232631] border border-white/[0.08] rounded-md transition-colors"
+                  >
+                    Centrar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onPatchConfig({
+                        image_layers: updateImageLayer(
+                          config.image_layers,
+                          selectedImageLayer.id,
+                          { rotation: 0, scale: 38 }
+                        ),
+                      })
+                    }
+                    className="py-1 px-2 text-[10px] font-medium text-[#c8c4bc] bg-[#1a1c23] hover:bg-[#232631] border border-white/[0.08] rounded-md transition-colors"
+                  >
+                    Restablecer
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
+        ) : (
+          <p className="text-[11px] text-[#7f838f] leading-snug">
+            Añade fotos, recortes PNG o texturas para moverlas en el lienzo o recortarlas dentro del texto (Clipping Mask).
+          </p>
+        )}
+      </div>
+
       {/* Presets Section */}
       <div className="p-4 flex-1 flex flex-col min-h-0">
         <div className="flex items-center justify-between mb-2.5">
@@ -1250,11 +1700,10 @@ export const LeftSourcePanel: React.FC<LeftSourcePanelProps> = ({
               key={cat.id}
               type="button"
               role="tab"
+              data-testid={`preset-cat-${cat.id}`}
               aria-selected={presetCategory === cat.id}
               onClick={() => setPresetCategory(cat.id)}
               className={`py-1 px-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap ${
-                cat.id === 'all' ? 'col-span-2' : ''
-              } ${
                 presetCategory === cat.id
                   ? 'bg-[#23262f] text-[#f5f2eb]'
                   : 'text-[#8c909c] hover:text-[#d5d2ca]'
@@ -1271,10 +1720,15 @@ export const LeftSourcePanel: React.FC<LeftSourcePanelProps> = ({
             const fxCount = preset.patch.effects?.length ?? 0;
             const layerCount = preset.patch.text_layers?.length ?? 0;
             const is3d = Boolean(preset.patch.mode_3d && preset.patch.mode_3d !== 'none');
+            const isMask = Boolean(
+              preset.patch.text_mask_source && preset.patch.text_mask_source !== 'none'
+            );
             const metaText = is3d
               ? fxCount > 0
                 ? `3D · ${fxCount} fx`
                 : '3D'
+              : isMask
+              ? 'Máscara'
               : layerCount > 0
               ? `${layerCount} capas`
               : fxCount > 0

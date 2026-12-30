@@ -28,6 +28,7 @@ interface EffectStackPanelProps {
 }
 
 const FAMILY_SHORT_LABELS: Record<EffectFamily, string> = {
+  editorial: 'Editorial',
   kinetic: 'Cinético',
   glitch: 'Glitch',
   liquid: 'Líquido',
@@ -48,7 +49,7 @@ export const EffectStackPanel: React.FC<EffectStackPanelProps> = ({
   onChange,
 }) => {
   const [catalogOpen, setCatalogOpen] = useState(false);
-  const [selectedFamily, setSelectedFamily] = useState<EffectFamily>('kinetic');
+  const [selectedFamily, setSelectedFamily] = useState<EffectFamily>('editorial');
 
   const atLimit = effects.length >= MAX_EFFECT_LAYERS;
   const familyEffects = EFFECT_CATALOG.filter((item) => item.family === selectedFamily);
@@ -59,7 +60,10 @@ export const EffectStackPanel: React.FC<EffectStackPanelProps> = ({
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-baseline gap-2">
           <p className="text-xs font-medium text-[#f5f2eb]">Stack de efectos</p>
-          <span className="text-[11px] font-mono tabular-nums text-[#7f838f]">
+          <span
+            data-testid="effect-stack-count"
+            className="text-[11px] font-mono tabular-nums text-[#7f838f]"
+          >
             {effects.length}/{MAX_EFFECT_LAYERS}
           </span>
         </div>
@@ -77,6 +81,7 @@ export const EffectStackPanel: React.FC<EffectStackPanelProps> = ({
       {/* Add Effect Trigger */}
       <button
         type="button"
+        data-testid="toggle-effect-catalog-btn"
         onClick={() => setCatalogOpen((open) => !open)}
         disabled={!catalogOpen && atLimit}
         aria-expanded={catalogOpen}
@@ -94,7 +99,9 @@ export const EffectStackPanel: React.FC<EffectStackPanelProps> = ({
         ) : (
           <>
             <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>{atLimit ? 'Límite de 8 capas alcanzado' : 'Añadir efecto'}</span>
+            <span>
+              {atLimit ? `Límite de ${MAX_EFFECT_LAYERS} capas alcanzado` : 'Añadir efecto'}
+            </span>
           </>
         )}
       </button>
@@ -108,16 +115,17 @@ export const EffectStackPanel: React.FC<EffectStackPanelProps> = ({
           <div
             role="tablist"
             aria-label="Familias de efectos"
-            className="grid grid-cols-5 gap-0.5 p-0.5 bg-[#15171d] rounded-md border border-white/[0.06]"
+            className="grid grid-cols-3 gap-1 p-1 bg-[#15171d] rounded-md border border-white/[0.06]"
           >
             {EFFECT_FAMILIES.map((fam) => (
               <button
                 key={fam.id}
                 type="button"
                 role="tab"
+                data-testid={`effect-family-${fam.id}`}
                 aria-selected={selectedFamily === fam.id}
                 onClick={() => setSelectedFamily(fam.id)}
-                className={`py-1 px-0.5 text-[10px] font-medium rounded transition-colors whitespace-nowrap ${
+                className={`py-1 px-1 text-[10px] font-medium rounded transition-colors whitespace-nowrap ${
                   selectedFamily === fam.id
                     ? 'bg-[#252833] text-[#f5f2eb]'
                     : 'text-[#8c909c] hover:text-[#d5d2ca]'

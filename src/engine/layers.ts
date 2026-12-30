@@ -36,6 +36,8 @@ const VALID_FONTS = new Set<string>([
   'bold',
   'condensed',
   'serif',
+  'didone',
+  'luxury',
   'mono',
   'wide',
   'retro',
