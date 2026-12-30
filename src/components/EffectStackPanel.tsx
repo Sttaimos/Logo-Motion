@@ -162,7 +162,7 @@ export const EffectStackPanel: React.FC<EffectStackPanelProps> = ({
           <p className="text-xs font-medium text-[#c8c4bc]">Sin efectos apilados</p>
           <p className="text-[11px] text-[#7f838f] leading-relaxed">
             Combina hasta {MAX_EFFECT_LAYERS} capas cinéticas, glitch, líquidas o de patrones, o
-            elige uno de los 18 presets.
+            elige uno de los presets disponibles.
           </p>
         </div>
       ) : (

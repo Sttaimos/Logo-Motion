@@ -16,6 +16,26 @@ import {
   VALID_MATERIALS_3D,
   VALID_MODES_3D,
 } from './scene3dMath';
+import {
+  LogoLayerOrder,
+  TextLayer,
+  createTextLayer,
+  normalizeTextLayers,
+} from './layers';
+import {
+  ColorGradePreset,
+  ExportQuality,
+  SHADER_BACKGROUND_IDS,
+  ShaderBackgroundMode,
+  VALID_COLOR_GRADES,
+  VALID_EXPORT_QUALITIES,
+} from './hdMath';
+import {
+  AudioGroove,
+  AudioMode,
+  VALID_AUDIO_GROOVES,
+  VALID_AUDIO_MODES,
+} from './audioEngine';
 
 export type SourceMode = 'text' | 'logo';
 export type BuiltinFont =
@@ -31,7 +51,7 @@ export type BuiltinFont =
   | 'pixel';
 export type TextCase = 'none' | 'upper' | 'lower';
 export type TextAlign = 'center' | 'left' | 'right';
-export type BackgroundMode = 'tornasol' | 'gradient' | 'solid' | 'black';
+export type BackgroundMode = 'tornasol' | 'gradient' | 'solid' | 'black' | ShaderBackgroundMode;
 export type ExportFormat = 'mp4' | 'gif';
 export type PresetCategory = 'all' | '3d' | 'classic' | 'glitch' | 'liquid' | 'kinetic' | 'pattern';
 
@@ -103,6 +123,27 @@ export interface StudioConfig {
   tilt_3d: number;
   repeat_3d: number;
   scale_3d: number;
+  text_layers: TextLayer[];
+  logo_overlay_enabled: boolean;
+  logo_x: number;
+  logo_y: number;
+  logo_scale: number;
+  logo_rotation: number;
+  logo_z: LogoLayerOrder;
+  bloom: number;
+  halation: number;
+  color_grade: ColorGradePreset;
+  export_quality: ExportQuality;
+  audio_mode: AudioMode;
+  audio_bpm: number;
+  audio_groove: AudioGroove;
+  audio_sensitivity: number;
+  audio_smoothing: number;
+  audio_target_scale: number;
+  audio_target_glow: number;
+  audio_target_effects: number;
+  audio_offset: number;
+  audio_include_in_mp4: boolean;
   effects: EffectLayer[];
 }
 
@@ -163,6 +204,27 @@ export const DEFAULT_CONFIG: StudioConfig = {
   tilt_3d: 18,
   repeat_3d: 2,
   scale_3d: 100,
+  text_layers: [],
+  logo_overlay_enabled: false,
+  logo_x: 50,
+  logo_y: 24,
+  logo_scale: 28,
+  logo_rotation: 0,
+  logo_z: 'front',
+  bloom: 0,
+  halation: 0,
+  color_grade: 'none',
+  export_quality: 'standard',
+  audio_mode: 'off',
+  audio_bpm: 120,
+  audio_groove: 'club',
+  audio_sensitivity: 70,
+  audio_smoothing: 45,
+  audio_target_scale: 75,
+  audio_target_glow: 65,
+  audio_target_effects: 55,
+  audio_offset: 0,
+  audio_include_in_mp4: true,
   effects: [],
 };
 
@@ -200,7 +262,20 @@ type NumericConfigKey =
   | 'spin_3d'
   | 'tilt_3d'
   | 'repeat_3d'
-  | 'scale_3d';
+  | 'scale_3d'
+  | 'logo_x'
+  | 'logo_y'
+  | 'logo_scale'
+  | 'logo_rotation'
+  | 'bloom'
+  | 'halation'
+  | 'audio_bpm'
+  | 'audio_sensitivity'
+  | 'audio_smoothing'
+  | 'audio_target_scale'
+  | 'audio_target_glow'
+  | 'audio_target_effects'
+  | 'audio_offset';
 
 export const RANGES: Record<NumericConfigKey, [number, number]> = {
   width: [320, 3840],
@@ -237,6 +312,19 @@ export const RANGES: Record<NumericConfigKey, [number, number]> = {
   tilt_3d: [-45, 45],
   repeat_3d: [1, 6],
   scale_3d: [50, 160],
+  logo_x: [5, 95],
+  logo_y: [5, 95],
+  logo_scale: [8, 95],
+  logo_rotation: [-180, 180],
+  bloom: [0, 100],
+  halation: [0, 100],
+  audio_bpm: [60, 180],
+  audio_sensitivity: [0, 100],
+  audio_smoothing: [0, 95],
+  audio_target_scale: [0, 100],
+  audio_target_glow: [0, 100],
+  audio_target_effects: [0, 100],
+  audio_offset: [0, 3600],
 };
 
 const INT_KEYS = new Set<NumericConfigKey>([
@@ -254,11 +342,18 @@ const INT_KEYS = new Set<NumericConfigKey>([
   'spin_3d',
   'repeat_3d',
   'scale_3d',
+  'audio_bpm',
 ]);
 
 const COLOR_KEYS = ['color', 'outline_color', 'bg_a', 'bg_b', 'bg_c'] as const;
 const VALID_SOURCES: readonly SourceMode[] = ['text', 'logo'];
-const VALID_BACKGROUNDS: readonly BackgroundMode[] = ['tornasol', 'gradient', 'solid', 'black'];
+const VALID_BACKGROUNDS: readonly BackgroundMode[] = [
+  'tornasol',
+  'gradient',
+  'solid',
+  'black',
+  ...SHADER_BACKGROUND_IDS,
+];
 const VALID_FONTS: readonly BuiltinFont[] = BUILTIN_FONTS.map((f) => f.value);
 const VALID_TEXT_CASES: readonly TextCase[] = ['none', 'upper', 'lower'];
 const VALID_TEXT_ALIGNS: readonly TextAlign[] = ['center', 'left', 'right'];
@@ -332,16 +427,22 @@ export function normalizeConfig(
   out.font = fnt;
 
   out.text = String(raw.text ?? out.text);
+  out.text_layers = raw.text_layers !== undefined ? normalizeTextLayers(raw.text_layers) : [];
   const lineCount = out.text.split('\n').length;
   if (out.text.length > 160 || lineCount > 6) {
     throw new Error('Máximo 160 caracteres y 6 líneas de texto.');
   }
-  if (out.source === 'text' && !out.text.trim()) {
+  if (out.source === 'text' && !out.text.trim() && out.text_layers.length === 0) {
     throw new Error('Escribe al menos un carácter de texto.');
   }
 
   out.logo_remove_bg = raw.logo_remove_bg !== undefined ? raw.logo_remove_bg === true : out.logo_remove_bg;
   out.logo_tint = raw.logo_tint !== undefined ? raw.logo_tint === true : out.logo_tint;
+  out.logo_overlay_enabled =
+    raw.logo_overlay_enabled !== undefined
+      ? raw.logo_overlay_enabled === true
+      : out.logo_overlay_enabled;
+  out.logo_z = raw.logo_z === 'back' ? 'back' : 'front';
   out.useCustomFont = raw.useCustomFont !== undefined ? raw.useCustomFont === true : out.useCustomFont;
   out.customFontLabel = String(raw.customFontLabel ?? out.customFontLabel).slice(0, 48);
 
@@ -382,6 +483,35 @@ export function normalizeConfig(
     throw new Error('material_3d: material 3D inválido.');
   }
   out.material_3d = mat3d as Material3D;
+
+  const grade = String(raw.color_grade ?? out.color_grade);
+  if (!VALID_COLOR_GRADES.has(grade)) {
+    throw new Error('color_grade: gradación de color inválida.');
+  }
+  out.color_grade = grade as ColorGradePreset;
+
+  const expQuality = String(raw.export_quality ?? out.export_quality);
+  if (!VALID_EXPORT_QUALITIES.has(expQuality)) {
+    throw new Error('export_quality: calidad de exportación inválida.');
+  }
+  out.export_quality = expQuality as ExportQuality;
+
+  const audioMode = String(raw.audio_mode ?? out.audio_mode);
+  if (!VALID_AUDIO_MODES.has(audioMode)) {
+    throw new Error('audio_mode: modo de audio inválido.');
+  }
+  out.audio_mode = audioMode as AudioMode;
+
+  const audioGroove = String(raw.audio_groove ?? out.audio_groove);
+  if (!VALID_AUDIO_GROOVES.has(audioGroove)) {
+    throw new Error('audio_groove: ritmo de audio inválido.');
+  }
+  out.audio_groove = audioGroove as AudioGroove;
+
+  out.audio_include_in_mp4 =
+    raw.audio_include_in_mp4 !== undefined
+      ? raw.audio_include_in_mp4 === true
+      : out.audio_include_in_mp4;
 
   out.effects = raw.effects !== undefined ? normalizeEffectLayers(raw.effects) : [];
 
@@ -1150,6 +1280,303 @@ export const STUDIO_PRESETS: StudioPreset[] = [
       repeat_3d: 3,
       scale_3d: 106,
       effects: [fx('holographic', 78, 1, 60)],
+    },
+  },
+  {
+    id: 'editorial_poster',
+    name: 'Editorial Poster',
+    subtitle: '3 capas independientes + fuentes mixtas',
+    category: 'classic',
+    swatches: ['#110e10', '#d97706', '#f4e8d5'],
+    patch: {
+      font: 'brutalist',
+      color: '#f4e8d5',
+      outline_color: '#f59e0b',
+      thickness: 3,
+      fill_min: 10,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 10,
+      pulse: 1.4,
+      tilt: 0,
+      cycles: 1,
+      glow: 32,
+      depth: 0,
+      background: 'tornasol',
+      bg_a: '#110e10',
+      bg_b: '#8a3e18',
+      bg_c: '#2d4756',
+      shimmer: 64,
+      light_speed: 1,
+      light: 32,
+      grain: 11,
+      particles: 16,
+      vignette: 52,
+      text_layers: [
+        createTextLayer(
+          {
+            id: 'ed_1',
+            text: 'NACHO',
+            x: 50,
+            y: 28,
+            scale: 46,
+            font: 'brutalist',
+            color: '#fff4e0',
+            outlineColor: '#fbbf24',
+            thickness: 3,
+            tracking: 4,
+            phaseOffset: 0,
+          },
+          0
+        ),
+        createTextLayer(
+          {
+            id: 'ed_2',
+            text: 'QUIRARTE',
+            x: 50,
+            y: 57,
+            scale: 38,
+            font: 'serif',
+            slant: -8,
+            color: '#f59e0b',
+            outlineColor: '#fff4e0',
+            thickness: 2.5,
+            tracking: 6,
+            phaseOffset: 28,
+          },
+          1
+        ),
+        createTextLayer(
+          {
+            id: 'ed_3',
+            text: 'LIVE SESSION · TOUR',
+            x: 50,
+            y: 80,
+            scale: 15,
+            font: 'mono',
+            color: '#cbd5e1',
+            outlineColor: '#f59e0b',
+            thickness: 1.5,
+            tracking: 22,
+            opacity: 88,
+            phaseOffset: 55,
+          },
+          2
+        ),
+      ],
+      effects: [fx('metallic_sweep', 58, 1, 42)],
+    },
+  },
+  {
+    id: 'aurora_cinema_hd',
+    name: 'Aurora Cinema HD',
+    category: 'classic',
+    subtitle: 'Fondo GPU aurora con bloom óptico HDR, halación 35mm y gradación cine.',
+    swatches: ['#070b14', '#0f766e', '#f59e0b'],
+    patch: {
+      font: 'wide',
+      scale: 78,
+      tracking: 4,
+      line_gap: -4,
+      thickness: 3,
+      color: '#fff6e6',
+      outline_color: '#ffd089',
+      fill_min: 18,
+      fill_max: 98,
+      fill_cycles: 1,
+      drift: 10,
+      pulse: 1.4,
+      cycles: 1,
+      glow: 44,
+      depth: 0,
+      background: 'aurora',
+      bg_a: '#070b14',
+      bg_b: '#0d5e58',
+      bg_c: '#f59e0b',
+      shimmer: 72,
+      light_speed: 1,
+      light: 30,
+      grain: 11,
+      particles: 22,
+      vignette: 56,
+      bloom: 56,
+      halation: 32,
+      color_grade: 'cinema',
+      effects: [fx('metallic_sweep', 52, 1, 48)],
+    },
+  },
+  {
+    id: 'concert_laser_3d',
+    name: 'Concert Laser 3D',
+    category: '3d',
+    subtitle: 'Monolito 3D cromado sobre haces láser GPU con bloom y oro escénico.',
+    swatches: ['#09090d', '#e59938', '#38bdf8'],
+    patch: {
+      font: 'brutalist',
+      scale: 76,
+      thickness: 3,
+      color: '#fff5e2',
+      outline_color: '#f59e0b',
+      fill_min: 35,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 6,
+      pulse: 1,
+      cycles: 1,
+      glow: 48,
+      depth: 0,
+      background: 'laser',
+      bg_a: '#09090d',
+      bg_b: '#e59938',
+      bg_c: '#38bdf8',
+      shimmer: 82,
+      light_speed: 1,
+      light: 44,
+      grain: 9,
+      particles: 28,
+      vignette: 56,
+      mode_3d: 'monolith',
+      material_3d: 'chrome',
+      spin_3d: 1,
+      tilt_3d: 16,
+      repeat_3d: 1,
+      scale_3d: 106,
+      bloom: 72,
+      halation: 26,
+      color_grade: 'amber',
+      effects: [],
+    },
+  },
+  {
+    id: 'liquid_obsidian',
+    name: 'Liquid Obsidian',
+    category: 'liquid',
+    subtitle: 'Cromo líquido sobre seda GPU obsidiana con bloom HDR y terciopelo nocturno.',
+    swatches: ['#0b0811', '#7c3aed', '#f59e0b'],
+    patch: {
+      font: 'bold',
+      scale: 80,
+      tracking: 2,
+      thickness: 3,
+      color: '#f5f0ff',
+      outline_color: '#e9d5ff',
+      fill_min: 22,
+      fill_max: 98,
+      fill_cycles: 1,
+      drift: 11,
+      pulse: 1.5,
+      cycles: 1,
+      glow: 42,
+      depth: 0,
+      background: 'silk',
+      bg_a: '#0b0811',
+      bg_b: '#7c3aed',
+      bg_c: '#f59e0b',
+      shimmer: 76,
+      light_speed: 1,
+      light: 34,
+      grain: 10,
+      particles: 18,
+      vignette: 58,
+      bloom: 55,
+      halation: 30,
+      color_grade: 'velvet',
+      effects: [fx('liquid_chrome', 68, 1, 50)],
+    },
+  },
+  {
+    id: 'bass_shockwave',
+    name: 'Bass Shockwave',
+    category: 'glitch',
+    subtitle: 'Audio-reactivo 124 BPM · Láser GPU + RGB Split + Bloom al golpe de bombo.',
+    swatches: ['#09090f', '#f43f5e', '#38bdf8'],
+    patch: {
+      font: 'brutalist',
+      scale: 80,
+      tracking: 3,
+      thickness: 3,
+      color: '#fff5f7',
+      outline_color: '#fb7185',
+      fill_min: 30,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 6,
+      pulse: 1,
+      cycles: 1,
+      glow: 44,
+      depth: 0,
+      background: 'laser',
+      bg_a: '#09090f',
+      bg_b: '#f43f5e',
+      bg_c: '#38bdf8',
+      shimmer: 78,
+      light_speed: 1,
+      light: 35,
+      grain: 11,
+      particles: 24,
+      vignette: 54,
+      bloom: 52,
+      halation: 26,
+      color_grade: 'cyber',
+      audio_mode: 'bpm',
+      audio_bpm: 124,
+      audio_groove: 'club',
+      audio_sensitivity: 82,
+      audio_smoothing: 38,
+      audio_target_scale: 85,
+      audio_target_glow: 78,
+      audio_target_effects: 75,
+      effects: [fx('rgb_split', 42, 1, 55), fx('broken_text', 28, 1, 45)],
+    },
+  },
+  {
+    id: 'club_pulse_3d',
+    name: 'Club Pulse 3D',
+    category: '3d',
+    subtitle: 'Audio-reactivo 128 BPM · Toroide 3D cromado + Prisma GPU + pulso musical.',
+    swatches: ['#080a14', '#8b5cf6', '#f59e0b'],
+    patch: {
+      font: 'wide',
+      scale: 76,
+      thickness: 3,
+      color: '#fff8ec',
+      outline_color: '#f59e0b',
+      fill_min: 40,
+      fill_max: 100,
+      fill_cycles: 1,
+      drift: 5,
+      pulse: 1,
+      cycles: 1,
+      glow: 40,
+      depth: 0,
+      background: 'prism',
+      bg_a: '#080a14',
+      bg_b: '#8b5cf6',
+      bg_c: '#f59e0b',
+      shimmer: 80,
+      light_speed: 1,
+      light: 32,
+      grain: 8,
+      particles: 22,
+      vignette: 50,
+      mode_3d: 'torus',
+      material_3d: 'chrome',
+      spin_3d: 1,
+      tilt_3d: 18,
+      repeat_3d: 2,
+      scale_3d: 104,
+      bloom: 48,
+      halation: 22,
+      color_grade: 'velvet',
+      audio_mode: 'bpm',
+      audio_bpm: 128,
+      audio_groove: 'club',
+      audio_sensitivity: 78,
+      audio_smoothing: 42,
+      audio_target_scale: 80,
+      audio_target_glow: 75,
+      audio_target_effects: 55,
+      effects: [fx('metallic_sweep', 45, 1, 40)],
     },
   },
 ];

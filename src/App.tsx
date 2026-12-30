@@ -11,6 +11,7 @@ import {
   serializeProject,
 } from './engine/config';
 import { ExportProgress, ExportResult, runStudioExport } from './engine/exporter';
+import { AnalyzedAudioTrack, analyzePcmToEnvelope } from './engine/audioEngine';
 import { TopBar } from './components/TopBar';
 import { LeftSourcePanel } from './components/LeftSourcePanel';
 import { StagePreview } from './components/StagePreview';
@@ -96,6 +97,9 @@ export default function App() {
   });
 
   const [activePresetId, setActivePresetId] = useState<string | null>('orange_pulse');
+  const [selectedLayerId, setSelectedLayerId] = useState<string | null>(
+    () => config.text_layers[0]?.id ?? null
+  );
   const [exportFormat, setExportFormat] = useState<ExportFormat>('mp4');
 
   const [logoImage, setLogoImage] = useState<HTMLImageElement | null>(null);
@@ -105,6 +109,14 @@ export default function App() {
   const [customFontFamily, setCustomFontFamily] = useState<string | null>(null);
   const [customFontDataUrl, setCustomFontDataUrl] = useState<string | null>(null);
   const [fontVersion, setFontVersion] = useState(0);
+
+  const [audioFile, setAudioFile] = useState<File | null>(null);
+  const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [audioFileName, setAudioFileName] = useState<string>('');
+  const [audioTrack, setAudioTrack] = useState<AnalyzedAudioTrack | null>(null);
+  const [audioBusy, setAudioBusy] = useState(false);
+  const [audioMuted, setAudioMuted] = useState(false);
+  const audioPcmRef = useRef<{ mono: Float32Array; sampleRate: number } | null>(null);
 
   const [isFontStudioOpen, setIsFontStudioOpen] = useState(false);
   const [ffmpegAvailable, setFfmpegAvailable] = useState<boolean | null>(null);
@@ -121,8 +133,12 @@ export default function App() {
   useEffect(() => {
     let active = true;
     fetch('/api/health')
-      .then((r) => r.json())
-      .then((data: { ffmpeg?: boolean }) => {
+      .then(async (r) => {
+        const ct = r.headers.get('content-type') || '';
+        if (!r.ok || !ct.includes('application/json')) return { ffmpeg: false };
+        return (await r.json()) as { ffmpeg?: boolean };
+      })
+      .then((data) => {
         if (active) setFfmpegAvailable(Boolean(data.ffmpeg));
       })
       .catch(() => {
@@ -132,6 +148,39 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  // Revoke local browser-exported Blob URLs when replaced or unmounted
+  useEffect(() => {
+    return () => {
+      if (exportResult?.isLocalBlob && exportResult.downloadUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(exportResult.downloadUrl);
+      }
+    };
+  }, [exportResult]);
+
+  // Revoke audio ObjectURL on replace or unmount
+  useEffect(() => {
+    return () => {
+      if (audioUrl && audioUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(audioUrl);
+      }
+    };
+  }, [audioUrl]);
+
+  // Re-slice analyzed audio bands instantly when clip offset or loop duration changes
+  useEffect(() => {
+    const pcm = audioPcmRef.current;
+    if (!pcm) return;
+    const analyzed = analyzePcmToEnvelope(
+      pcm.mono,
+      pcm.sampleRate,
+      config.audio_offset,
+      config.duration,
+      Math.max(90, Math.min(360, config.duration * 30)),
+      96
+    );
+    setAudioTrack(analyzed);
+  }, [config.audio_offset, config.duration]);
 
   // Re-trigger canvas render once Google Fonts finish loading
   useEffect(() => {
@@ -171,8 +220,14 @@ export default function App() {
   }, []);
 
   const handleApplyPreset = useCallback((preset: StudioPreset) => {
+    const presetLayers = preset.patch.text_layers
+      ? preset.patch.text_layers.map((l) => ({ ...l }))
+      : null;
+    const isCalligramPreset = Boolean(preset.patch.typo_shape && preset.patch.typo_shape !== 'none');
+
     setConfig((prev) => ({
       ...prev,
+      ...(presetLayers ? { source: 'text' as const } : {}),
       typo_shape: 'none',
       typo_fill_mode: DEFAULT_CONFIG.typo_fill_mode,
       typo_density: DEFAULT_CONFIG.typo_density,
@@ -184,9 +239,19 @@ export default function App() {
       tilt_3d: DEFAULT_CONFIG.tilt_3d,
       repeat_3d: DEFAULT_CONFIG.repeat_3d,
       scale_3d: DEFAULT_CONFIG.scale_3d,
+      bloom: 0,
+      halation: 0,
+      color_grade: 'none',
+      audio_mode: 'off',
       ...preset.patch,
+      text_layers: presetLayers ?? (isCalligramPreset ? [] : prev.text_layers),
       effects: (preset.patch.effects ?? []).map((layer) => ({ ...layer })),
     }));
+    if (presetLayers) {
+      setSelectedLayerId(presetLayers[0]?.id ?? null);
+    } else if (isCalligramPreset) {
+      setSelectedLayerId(null);
+    }
     setActivePresetId(preset.id);
     setExportResult(null);
     setExportError(null);
@@ -202,11 +267,15 @@ export default function App() {
       height: prev.height,
       fps: prev.fps,
       duration: prev.duration,
+      export_quality: prev.export_quality,
       useCustomFont: prev.useCustomFont,
       customFontLabel: prev.customFontLabel,
       ...defaultPreset.patch,
+      text_layers: [],
+      logo_overlay_enabled: false,
       effects: [],
     }));
+    setSelectedLayerId(null);
     setActivePresetId(defaultPreset.id);
     setExportResult(null);
   }, []);
@@ -261,6 +330,82 @@ export default function App() {
     setLogoImage(null);
     setLogoDataUrl(null);
     setLogoFileName('');
+    setConfig((prev) => ({ ...prev, logo_overlay_enabled: false }));
+    setSelectedLayerId((cur) => (cur === '__logo__' ? null : cur));
+    setExportResult(null);
+  }, []);
+
+  const handleUploadAudio = useCallback(
+    async (file: File) => {
+      setNotice(null);
+      if (file.size > 25 * 1024 * 1024) {
+        setNotice({ kind: 'error', message: 'La pista de audio supera el límite de 25 MB.' });
+        return;
+      }
+      setAudioBusy(true);
+      try {
+        const buffer = await file.arrayBuffer();
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const audioCtx = new AudioCtx();
+        let decoded: AudioBuffer;
+        try {
+          decoded = await audioCtx.decodeAudioData(buffer.slice(0));
+        } finally {
+          await audioCtx.close().catch(() => undefined);
+        }
+
+        const len = decoded.length;
+        const channels = decoded.numberOfChannels;
+        const mono = new Float32Array(len);
+        for (let ch = 0; ch < channels; ch++) {
+          const chData = decoded.getChannelData(ch);
+          for (let i = 0; i < len; i++) {
+            mono[i] += chData[i] / channels;
+          }
+        }
+
+        audioPcmRef.current = { mono, sampleRate: decoded.sampleRate };
+        const analyzed = analyzePcmToEnvelope(
+          mono,
+          decoded.sampleRate,
+          0,
+          config.duration,
+          Math.max(90, Math.min(360, config.duration * 30)),
+          96
+        );
+
+        const nextUrl = URL.createObjectURL(file);
+        setAudioFile(file);
+        setAudioUrl(nextUrl);
+        setAudioFileName(file.name);
+        setAudioTrack(analyzed);
+        setConfig((prev) => ({ ...prev, audio_mode: 'track', audio_offset: 0 }));
+        setExportResult(null);
+        setNotice({ kind: 'info', message: `Audio "${file.name}" analizado y sincronizado.` });
+      } catch (err) {
+        setNotice({
+          kind: 'error',
+          message:
+            err instanceof Error
+              ? `No se pudo decodificar el audio: ${err.message}`
+              : 'Formato de audio no compatible.',
+        });
+      } finally {
+        setAudioBusy(false);
+      }
+    },
+    [config.duration]
+  );
+
+  const handleClearAudio = useCallback(() => {
+    audioPcmRef.current = null;
+    setAudioFile(null);
+    setAudioUrl(null);
+    setAudioFileName('');
+    setAudioTrack(null);
+    setConfig((prev) => ({ ...prev, audio_mode: 'off', audio_offset: 0 }));
     setExportResult(null);
   }, []);
 
@@ -358,6 +503,7 @@ export default function App() {
         ...project.config,
         useCustomFont: Boolean(nextFontFamily && project.config.useCustomFont),
       });
+      setSelectedLayerId(project.config.text_layers[0]?.id ?? null);
       setActivePresetId(null);
       setExportResult(null);
       setExportError(null);
@@ -393,8 +539,11 @@ export default function App() {
         projectName,
         logoImage,
         customFontFamily,
+        audioTrack,
+        audioFile,
         signal: controller.signal,
         onProgress: setExportProgress,
+        preferBrowser: ffmpegAvailable === false,
       });
       setExportResult(result);
     } catch (err) {
@@ -408,7 +557,17 @@ export default function App() {
       setIsExporting(false);
       setExportProgress(null);
     }
-  }, [isExporting, config, exportFormat, projectName, logoImage, customFontFamily]);
+  }, [
+    isExporting,
+    config,
+    exportFormat,
+    projectName,
+    logoImage,
+    customFontFamily,
+    audioTrack,
+    audioFile,
+    ffmpegAvailable,
+  ]);
 
   const handleCancelExport = useCallback(() => {
     abortControllerRef.current?.abort();
@@ -458,8 +617,10 @@ export default function App() {
         <LeftSourcePanel
           config={config}
           activePresetId={activePresetId}
+          selectedLayerId={selectedLayerId}
           logoPreviewUrl={logoDataUrl}
           logoFileName={logoFileName}
+          onSelectLayer={setSelectedLayerId}
           onPatchConfig={handlePatchConfig}
           onApplyPreset={handleApplyPreset}
           onUploadLogo={handleUploadLogo}
@@ -473,7 +634,13 @@ export default function App() {
           config={config}
           logoImage={logoImage}
           customFontFamily={customFontFamily}
+          audioTrack={audioTrack}
+          audioUrl={audioUrl}
+          audioMuted={audioMuted}
+          onToggleAudioMute={() => setAudioMuted((m) => !m)}
           fontVersion={fontVersion}
+          selectedLayerId={selectedLayerId}
+          onSelectLayer={setSelectedLayerId}
           exportFormat={exportFormat}
           onExportFormatChange={(fmt) => {
             setExportFormat(fmt);
@@ -492,8 +659,18 @@ export default function App() {
 
         <InspectorPanel
           config={config}
+          selectedLayerId={selectedLayerId}
+          hasCombinedLogo={Boolean(logoDataUrl && config.logo_overlay_enabled)}
+          audioTrack={audioTrack}
+          audioFileName={audioFileName}
+          audioBusy={audioBusy}
+          audioMuted={audioMuted}
+          onSelectLayer={setSelectedLayerId}
           onPatchConfig={handlePatchConfig}
           onResetInspector={handleResetInspector}
+          onUploadAudio={handleUploadAudio}
+          onClearAudio={handleClearAudio}
+          onToggleAudioMute={() => setAudioMuted((m) => !m)}
         />
       </div>
 

@@ -22,6 +22,42 @@ import {
 } from './effectPass';
 import { renderTypoArtMask } from './typoArt';
 import { Scene3DPass } from './scene3d';
+import type { TextLayer } from './layers';
+import { isShaderBackground } from './hdMath';
+import { HDShaderBackdrop } from './hdShaders';
+import { CinemaPostPass } from './cinemaPost';
+import { AnalyzedAudioTrack, computeAudioModulation } from './audioEngine';
+
+export interface LayerBounds {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+interface PreparedLayerAsset {
+  layer: TextLayer;
+  maskCanvas: HTMLCanvasElement;
+  edgeCanvas: HTMLCanvasElement;
+  fgColored: HTMLCanvasElement;
+  edgeColored: HTMLCanvasElement;
+  haloColored: HTMLCanvasElement;
+  shadowColored: HTMLCanvasElement;
+  tightW: number;
+  tightH: number;
+}
+
+interface PreparedLogoOverlay {
+  maskCanvas: HTMLCanvasElement;
+  edgeCanvas: HTMLCanvasElement;
+  fgColored: HTMLCanvasElement;
+  edgeColored: HTMLCanvasElement;
+  haloColored: HTMLCanvasElement;
+  shadowColored: HTMLCanvasElement;
+  originalCanvas: HTMLCanvasElement | null;
+  tightW: number;
+  tightH: number;
+}
 
 interface PreparedAssets {
   maskCanvas: HTMLCanvasElement;
@@ -395,6 +431,129 @@ function createLogoShape(
   return { mask, original };
 }
 
+function createSingleTextMask(
+  layer: TextLayer,
+  w: number,
+  h: number,
+  customFontFamily: string | null
+): HTMLCanvasElement {
+  const fontFamily =
+    layer.useCustomFont && customFontFamily
+      ? `"${customFontFamily}", sans-serif`
+      : fontStackForBuiltin(layer.font);
+
+  const lines = applyTextCase(layer.text, layer.textCase).split('\n');
+  const maxW = Math.max(16, Math.floor(w * 0.92));
+  const maxH = Math.max(12, Math.floor((h * layer.scale) / 100));
+
+  const scratch = makeCanvas(16, 16);
+  const sctx = scratch.getContext('2d');
+  if (!sctx) return makeCanvas(16, 16);
+
+  let chosenSize = 12;
+  let widths: number[] = [];
+  let lineStep = 14;
+  let ascent = 10;
+  let descent = 3;
+
+  const startSize = Math.max(12, maxH);
+  const stepDown = Math.max(1, Math.floor(h / 100));
+
+  for (let size = startSize; size >= 8; size -= stepDown) {
+    sctx.font = `${layer.weight} ${size}px ${fontFamily}`;
+    const track = (layer.tracking * size) / 100;
+    const sample = sctx.measureText('ÁÉÍÓÚÑMgjpq');
+    ascent = sample.actualBoundingBoxAscent || size * 0.78;
+    descent = sample.actualBoundingBoxDescent || size * 0.22;
+    lineStep = Math.max(size * 0.35, ascent + descent + (layer.lineGap * size) / 100);
+    widths = lines.map((line) => measureTrackedLine(sctx, line, track));
+    const maxLineW = Math.max(0, ...widths);
+    const totalH = ascent + descent + (lines.length - 1) * lineStep;
+
+    chosenSize = size;
+    if (maxLineW + size * 0.12 <= maxW && totalH <= maxH) {
+      break;
+    }
+  }
+
+  const maxLineW = Math.max(1, ...widths);
+  const totalBlockH = ascent + descent + (lines.length - 1) * lineStep;
+  const slantRad = (-layer.slant * Math.PI) / 180;
+  const slantTan = Math.tan(slantRad);
+  const slantExtra = Math.ceil(Math.abs(slantTan) * totalBlockH);
+  const padding = Math.max(8, Math.round(chosenSize * 0.22)) + slantExtra;
+  const tw = Math.max(2, Math.ceil(maxLineW) + padding * 2);
+  const th = Math.max(2, Math.ceil(totalBlockH) + padding * 2);
+
+  const raw = makeCanvas(tw, th);
+  const ctx = raw.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return raw;
+
+  ctx.save();
+  if (Math.abs(slantTan) > 1e-4) {
+    ctx.translate(tw / 2, th / 2);
+    ctx.transform(1, 0, slantTan, 1, 0, 0);
+    ctx.translate(-tw / 2, -th / 2);
+  }
+  ctx.font = `${layer.weight} ${chosenSize}px ${fontFamily}`;
+  ctx.fillStyle = '#ffffff';
+  ctx.textBaseline = 'alphabetic';
+  const track = (layer.tracking * chosenSize) / 100;
+  const align = layer.textAlign ?? 'center';
+  const blockLeft = (tw - maxLineW) / 2;
+
+  lines.forEach((line, idx) => {
+    const lineW = widths[idx] ?? 0;
+    let cx = blockLeft + (maxLineW - lineW) / 2;
+    if (align === 'left') {
+      cx = blockLeft;
+    } else if (align === 'right') {
+      cx = blockLeft + (maxLineW - lineW);
+    }
+    const cy = padding + ascent + idx * lineStep;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      ctx.fillText(ch, cx, cy);
+      cx += ctx.measureText(ch).width + track;
+    }
+  });
+  ctx.restore();
+
+  const img = ctx.getImageData(0, 0, tw, th).data;
+  let minX = tw;
+  let minY = th;
+  let maxX = 0;
+  let maxY = 0;
+  for (let y = 0; y < th; y++) {
+    for (let x = 0; x < tw; x++) {
+      if (img[(y * tw + x) * 4 + 3] > 2) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < minX || maxY < minY) return raw;
+  const cw = maxX - minX + 1;
+  const ch = maxY - minY + 1;
+  const cropped = makeCanvas(cw, ch);
+  cropped.getContext('2d')?.drawImage(raw, minX, minY, cw, ch, 0, 0, cw, ch);
+  return cropped;
+}
+
+function buildHaloCanvas(paddedMask: HTMLCanvasElement, stageH: number): HTMLCanvasElement {
+  const haloCanvas = makeCanvas(paddedMask.width, paddedMask.height);
+  const hctx = haloCanvas.getContext('2d');
+  if (hctx) {
+    const blurPx = Math.max(1, stageH * 0.012);
+    hctx.filter = `blur(${blurPx.toFixed(1)}px)`;
+    hctx.drawImage(paddedMask, 0, 0);
+    hctx.filter = 'none';
+  }
+  return haloCanvas;
+}
+
 export class MotionRenderer {
   public readonly w: number;
   public readonly h: number;
@@ -405,6 +564,11 @@ export class MotionRenderer {
   private edgeColored: HTMLCanvasElement;
   private haloColored: HTMLCanvasElement;
   private shadowColored: HTMLCanvasElement;
+  private isMultiLayer: boolean;
+  private preparedLayers: PreparedLayerAsset[];
+  private logoOverlay: PreparedLogoOverlay | null;
+  private compositeMaskCanvas: HTMLCanvasElement | null;
+  private compositeEdgeCanvas: HTMLCanvasElement | null;
   private bgCache: BackgroundFieldCache;
   private bgCols: [[number, number, number], [number, number, number], [number, number, number]];
   private particles: ParticleSeed[];
@@ -414,6 +578,9 @@ export class MotionRenderer {
   private composeLayers: EffectLayer[];
   private postLayers: EffectLayer[];
   private scene3d: Scene3DPass | null;
+  private shaderBackdrop: HDShaderBackdrop | null;
+  private cinemaPost: CinemaPostPass | null;
+  private audioTrack: AnalyzedAudioTrack | null;
 
   constructor(
     cfg: StudioConfig,
@@ -422,15 +589,23 @@ export class MotionRenderer {
     options?: {
       logoImage?: HTMLImageElement | null;
       customFontFamily?: string | null;
+      audioTrack?: AnalyzedAudioTrack | null;
     }
   ) {
     this.cfg = cfg;
     this.w = Math.max(2, Math.round(width));
     this.h = Math.max(2, Math.round(height));
 
+    const hasTextLayers = cfg.source === 'text' && (cfg.text_layers?.length ?? 0) > 0;
+    const hasLogoOverlay =
+      cfg.source === 'text' && cfg.logo_overlay_enabled === true && Boolean(options?.logoImage);
+    this.isMultiLayer = hasTextLayers || hasLogoOverlay;
+
     const { mask, original } =
       cfg.source === 'logo' && options?.logoImage
         ? createLogoShape(cfg, this.w, this.h, options.logoImage)
+        : hasTextLayers
+        ? { mask: makeCanvas(4, 4), original: null }
         : createTextShape(cfg, this.w, this.h, options?.customFontFamily ?? null);
 
     const pad = Math.max(12, Math.round(this.h * (0.035 + cfg.glow * 0.001)));
@@ -445,15 +620,7 @@ export class MotionRenderer {
 
     const px = cfg.thickness > 0 ? Math.max(1, Math.round((this.h * cfg.thickness) / 1080)) : 0;
     const edgeCanvas = buildContourEdge(paddedMask, px);
-
-    const haloCanvas = makeCanvas(paddedMask.width, paddedMask.height);
-    const hctx = haloCanvas.getContext('2d');
-    if (hctx) {
-      const blurPx = Math.max(1, this.h * 0.012);
-      hctx.filter = `blur(${blurPx.toFixed(1)}px)`;
-      hctx.drawImage(paddedMask, 0, 0);
-      hctx.filter = 'none';
-    }
+    const haloCanvas = buildHaloCanvas(paddedMask, this.h);
 
     this.assets = {
       maskCanvas: paddedMask,
@@ -469,9 +636,75 @@ export class MotionRenderer {
     this.haloColored = buildColoredMask(haloCanvas, cfg.outline_color);
     this.shadowColored = buildColoredMask(paddedMask, '#190e14');
 
+    // Prepare independent per-word text layers when active
+    this.preparedLayers = [];
+    if (hasTextLayers) {
+      for (const layer of cfg.text_layers) {
+        if (!layer.visible || !layer.text.trim()) continue;
+        const lMask = createSingleTextMask(layer, this.w, this.h, options?.customFontFamily ?? null);
+        const lPad = Math.max(10, Math.round(this.h * (0.03 + cfg.glow * 0.0009)));
+        const lPadded = makeCanvas(lMask.width + lPad * 2, lMask.height + lPad * 2);
+        lPadded.getContext('2d')?.drawImage(lMask, lPad, lPad);
+        const lPx =
+          layer.thickness > 0 ? Math.max(1, Math.round((this.h * layer.thickness) / 1080)) : 0;
+        const lEdge = buildContourEdge(lPadded, lPx);
+        const lHalo = buildHaloCanvas(lPadded, this.h);
+
+        this.preparedLayers.push({
+          layer,
+          maskCanvas: lPadded,
+          edgeCanvas: lEdge,
+          fgColored: buildColoredMask(lPadded, layer.color),
+          edgeColored: buildColoredMask(lEdge, layer.outlineColor),
+          haloColored: buildColoredMask(lHalo, layer.outlineColor),
+          shadowColored: buildColoredMask(lPadded, '#190e14'),
+          tightW: lMask.width,
+          tightH: lMask.height,
+        });
+      }
+    }
+
+    // Prepare combined logo overlay alongside text / layers
+    this.logoOverlay = null;
+    if (hasLogoOverlay && options?.logoImage) {
+      const logoCfg: StudioConfig = { ...cfg, scale: cfg.logo_scale };
+      const { mask: oMask, original: oOrig } = createLogoShape(
+        logoCfg,
+        this.w,
+        this.h,
+        options.logoImage
+      );
+      const oPad = Math.max(10, Math.round(this.h * (0.03 + cfg.glow * 0.0009)));
+      const oPadded = makeCanvas(oMask.width + oPad * 2, oMask.height + oPad * 2);
+      oPadded.getContext('2d')?.drawImage(oMask, oPad, oPad);
+      let oOrigPadded: HTMLCanvasElement | null = null;
+      if (oOrig && !cfg.logo_tint) {
+        oOrigPadded = makeCanvas(oPadded.width, oPadded.height);
+        oOrigPadded.getContext('2d')?.drawImage(oOrig, oPad, oPad);
+      }
+      const oEdge = buildContourEdge(oPadded, px);
+      const oHalo = buildHaloCanvas(oPadded, this.h);
+      this.logoOverlay = {
+        maskCanvas: oPadded,
+        edgeCanvas: oEdge,
+        fgColored: buildColoredMask(oPadded, cfg.color),
+        edgeColored: buildColoredMask(oEdge, cfg.outline_color),
+        haloColored: buildColoredMask(oHalo, cfg.outline_color),
+        shadowColored: buildColoredMask(oPadded, '#190e14'),
+        originalCanvas: oOrigPadded,
+        tightW: oMask.width,
+        tightH: oMask.height,
+      };
+    }
+
     this.bgCols = [hexToRgb(cfg.bg_a), hexToRgb(cfg.bg_b), hexToRgb(cfg.bg_c)];
     this.particles = generateParticles(cfg.particles, cfg.seed);
-    this.scratch = createScratchBuffers(this.w, this.h, paddedMask.width, paddedMask.height);
+    this.scratch = this.isMultiLayer
+      ? createScratchBuffers(this.w, this.h, this.w, this.h)
+      : createScratchBuffers(this.w, this.h, paddedMask.width, paddedMask.height);
+
+    this.compositeMaskCanvas = this.isMultiLayer ? makeCanvas(this.w, this.h) : null;
+    this.compositeEdgeCanvas = this.isMultiLayer ? makeCanvas(this.w, this.h) : null;
 
     const activeEffects = (cfg.effects ?? []).filter((l) => l.enabled && l.intensity > 0);
     this.phaseLayers = activeEffects.filter((l) => EFFECT_BY_TYPE[l.type]?.stage === 'phase');
@@ -479,6 +712,15 @@ export class MotionRenderer {
     this.composeLayers = activeEffects.filter((l) => EFFECT_BY_TYPE[l.type]?.stage === 'compose');
     this.postLayers = activeEffects.filter((l) => EFFECT_BY_TYPE[l.type]?.stage === 'post');
     this.scene3d = cfg.mode_3d && cfg.mode_3d !== 'none' ? new Scene3DPass(cfg, this.w, this.h) : null;
+    this.audioTrack = options?.audioTrack ?? null;
+    this.shaderBackdrop = isShaderBackground(cfg.background)
+      ? new HDShaderBackdrop(this.w, this.h)
+      : null;
+    const needsAudioBloom = cfg.audio_mode !== 'off' && cfg.audio_sensitivity > 0 && cfg.audio_target_glow > 0;
+    this.cinemaPost =
+      cfg.bloom > 0 || cfg.halation > 0 || cfg.color_grade !== 'none' || needsAudioBloom
+        ? new CinemaPostPass(this.w, this.h)
+        : null;
 
     // Compact procedural color field (exact periodic tornasol & coherent noise)
     const bw = Math.min(260, this.w);
@@ -529,7 +771,12 @@ export class MotionRenderer {
     };
   }
 
-  private renderBackground(ctx: CanvasRenderingContext2D, p: number, lightAngle: number): void {
+  private renderBackground(
+    ctx: CanvasRenderingContext2D,
+    p: number,
+    lightAngle: number,
+    lightBoost = 0
+  ): void {
     const c = this.cfg;
     if (c.background === 'black') {
       ctx.fillStyle = '#000000';
@@ -542,8 +789,23 @@ export class MotionRenderer {
       return;
     }
 
-    const { bw, bh, canvas, ctx: bctx, imageData, xGrid, yGrid, radGrid, noise0, noise1, noise2 } =
-      this.bgCache;
+    const gpuCfg =
+      lightBoost > 0.5
+        ? {
+            ...c,
+            light: Math.min(100, c.light + lightBoost),
+            shimmer: Math.min(100, c.shimmer + lightBoost * 0.65),
+          }
+        : c;
+
+    const renderedGpuBackdrop =
+      isShaderBackground(c.background) &&
+      this.shaderBackdrop !== null &&
+      this.shaderBackdrop.renderTo2D(ctx, this.w, this.h, gpuCfg, c.background, p);
+
+    if (!renderedGpuBackdrop) {
+      const { bw, bh, canvas, ctx: bctx, imageData, xGrid, yGrid, radGrid, noise0, noise1, noise2 } =
+        this.bgCache;
     const data = imageData.data;
     const [a, b, d] = this.bgCols;
     const total = bw * bh;
@@ -553,9 +815,9 @@ export class MotionRenderer {
     const cx = 0.5 + 0.15 * cosT;
     const cy = 0.53 + 0.13 * sinT;
     const beamCenter = 0.63 + 0.27 * sinT;
-    const lightAmt = c.light / 100;
+    const lightAmt = Math.min(1.4, (c.light + lightBoost) / 100);
     const vigAmt = c.vignette / 115;
-    const shimmerScale = c.shimmer / 65;
+    const shimmerScale = Math.min(100, c.shimmer + lightBoost * 0.5) / 65;
     const isTornasol = c.background === 'tornasol';
 
     const cosP = Math.cos(TAU * p);
@@ -623,10 +885,11 @@ export class MotionRenderer {
       data[idx + 3] = 255;
     }
 
-    bctx.putImageData(imageData, 0, 0);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(canvas, 0, 0, this.w, this.h);
+      bctx.putImageData(imageData, 0, 0);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(canvas, 0, 0, this.w, this.h);
+    }
 
     // Periodic floating dust/light particles
     if (this.particles.length > 0) {
@@ -652,29 +915,188 @@ export class MotionRenderer {
         : rawPhase;
     const state = computeFrameState(this.cfg, warpedPhase, this.h);
     const c = this.cfg;
+    const audio = computeAudioModulation(c, rawPhase, this.audioTrack);
+    const effectiveZoom = state.zoom * (1 + audio.scaleBoost);
+    const effectiveGlow = Math.min(165, c.glow + audio.glowBoost);
+    const effectiveBloom = Math.min(100, c.bloom + audio.bloomBoost);
+    const boostEffects = (layers: EffectLayer[]): EffectLayer[] =>
+      audio.effectBoost > 0.5
+        ? layers.map((l) => ({ ...l, intensity: Math.min(100, l.intensity + audio.effectBoost) }))
+        : layers;
 
     ctx.save();
-    this.renderBackground(ctx, state.phase, state.lightAngle);
+    this.renderBackground(ctx, state.phase, state.lightAngle, audio.lightBoost);
 
     const cx = (this.w * c.x) / 100 + state.offsetX;
     const cy = (this.h * c.y) / 100 + state.offsetY;
     const rad = (state.angleDeg * Math.PI) / 180;
 
-    // Fast direct 2D path when 3D is off and no style/composition effects are active
-    if (!this.scene3d && this.styleLayers.length === 0 && this.composeLayers.length === 0) {
+    // Multi-layer composition path (independent text layers and/or combined logo overlay)
+    if (this.isMultiLayer) {
+      const sctx = this.scratch.subjectCtx;
+      const scanvas = this.scratch.subjectCanvas;
+      sctx.clearRect(0, 0, scanvas.width, scanvas.height);
+
+      const needStyleMasks =
+        this.styleLayers.length > 0 &&
+        this.compositeMaskCanvas !== null &&
+        this.compositeEdgeCanvas !== null;
+      const mctx = needStyleMasks ? this.compositeMaskCanvas!.getContext('2d') : null;
+      const ectx = needStyleMasks ? this.compositeEdgeCanvas!.getContext('2d') : null;
+      if (mctx) mctx.clearRect(0, 0, this.w, this.h);
+      if (ectx) ectx.clearRect(0, 0, this.w, this.h);
+
+      const drawStamped = (
+        target: CanvasRenderingContext2D,
+        img: HTMLCanvasElement,
+        tx: number,
+        ty: number,
+        rotRad: number,
+        zoom: number,
+        alpha: number
+      ) => {
+        if (alpha <= 0.002) return;
+        target.save();
+        target.globalAlpha = Math.max(0, Math.min(1, alpha));
+        target.translate(tx, ty);
+        if (Math.abs(rotRad) > 1e-5) target.rotate(rotRad);
+        if (Math.abs(zoom - 1) > 1e-5) target.scale(zoom, zoom);
+        target.drawImage(img, -img.width / 2, -img.height / 2);
+        target.restore();
+      };
+
+      const renderLogoStamp = () => {
+        if (!this.logoOverlay) return;
+        const lo = this.logoOverlay;
+        const lx = (this.w * c.logo_x) / 100 + state.offsetX;
+        const ly = (this.h * c.logo_y) / 100 + state.offsetY;
+        const lRad = ((c.logo_rotation + state.angleDeg) * Math.PI) / 180;
+        if (effectiveGlow > 0) {
+          drawStamped(sctx, lo.haloColored, lx, ly, lRad, effectiveZoom, effectiveGlow / 165);
+        }
+        if (c.depth > 0) {
+          const depthPx = Math.max(1, Math.floor((c.depth * this.h) / 1080));
+          const step = Math.max(1, Math.floor(depthPx / 6));
+          for (let i = depthPx; i > 0; i -= step) {
+            drawStamped(sctx, lo.shadowColored, lx + i, ly + i, lRad, effectiveZoom, 0.5);
+          }
+        }
+        const fillSrc = lo.originalCanvas ?? lo.fgColored;
+        drawStamped(sctx, fillSrc, lx, ly, lRad, effectiveZoom, state.fill);
+        if (c.thickness > 0) {
+          drawStamped(sctx, lo.edgeColored, lx, ly, lRad, effectiveZoom, state.edgeOpacity);
+        }
+        if (mctx) drawStamped(mctx, lo.maskCanvas, lx, ly, lRad, effectiveZoom, 1);
+        if (ectx && c.thickness > 0) drawStamped(ectx, lo.edgeCanvas, lx, ly, lRad, effectiveZoom, 1);
+      };
+
+      if (c.logo_z === 'back') renderLogoStamp();
+
+      if (this.preparedLayers.length > 0) {
+        for (const item of this.preparedLayers) {
+          const { layer } = item;
+          const layerAlpha = layer.opacity / 100;
+          if (layerAlpha <= 0.002) continue;
+          const shiftedPhase = (warpedPhase + layer.phaseOffset / 100) % 1;
+          const ls = computeFrameState(c, shiftedPhase, this.h);
+          const lZoom = ls.zoom * (1 + audio.scaleBoost);
+          const lx = (this.w * layer.x) / 100 + ls.offsetX;
+          const ly = (this.h * layer.y) / 100 + ls.offsetY;
+          const lRad = ((layer.rotation + ls.angleDeg) * Math.PI) / 180;
+
+          if (effectiveGlow > 0) {
+            drawStamped(sctx, item.haloColored, lx, ly, lRad, lZoom, (effectiveGlow / 165) * layerAlpha);
+          }
+          if (c.depth > 0) {
+            const depthPx = Math.max(1, Math.floor((c.depth * this.h) / 1080));
+            const step = Math.max(1, Math.floor(depthPx / 6));
+            for (let i = depthPx; i > 0; i -= step) {
+              drawStamped(sctx, item.shadowColored, lx + i, ly + i, lRad, lZoom, 0.5 * layerAlpha);
+            }
+          }
+          drawStamped(sctx, item.fgColored, lx, ly, lRad, lZoom, ls.fill * layerAlpha);
+          if (layer.thickness > 0) {
+            drawStamped(sctx, item.edgeColored, lx, ly, lRad, lZoom, ls.edgeOpacity * layerAlpha);
+          }
+          if (mctx) drawStamped(mctx, item.maskCanvas, lx, ly, lRad, lZoom, layerAlpha);
+          if (ectx && layer.thickness > 0) {
+            drawStamped(ectx, item.edgeCanvas, lx, ly, lRad, lZoom, layerAlpha);
+          }
+        }
+      } else {
+        // Classic single text block combined with logo overlay
+        if (effectiveGlow > 0) {
+          drawStamped(sctx, this.haloColored, cx, cy, rad, effectiveZoom, effectiveGlow / 165);
+        }
+        if (c.depth > 0) {
+          const depthPx = Math.max(1, Math.floor((c.depth * this.h) / 1080));
+          const step = Math.max(1, Math.floor(depthPx / 6));
+          for (let i = depthPx; i > 0; i -= step) {
+            drawStamped(sctx, this.shadowColored, cx + i, cy + i, rad, effectiveZoom, 0.5);
+          }
+        }
+        drawStamped(sctx, this.fgColored, cx, cy, rad, effectiveZoom, state.fill);
+        if (c.thickness > 0) {
+          drawStamped(sctx, this.edgeColored, cx, cy, rad, effectiveZoom, state.edgeOpacity);
+        }
+        if (mctx) drawStamped(mctx, this.assets.maskCanvas, cx, cy, rad, effectiveZoom, 1);
+        if (ectx && c.thickness > 0) {
+          drawStamped(ectx, this.assets.edgeCanvas, cx, cy, rad, effectiveZoom, 1);
+        }
+      }
+
+      if (c.logo_z !== 'back') renderLogoStamp();
+
+      if (needStyleMasks) {
+        applyIdentityStyleEffects(
+          scanvas,
+          this.compositeMaskCanvas!,
+          this.compositeEdgeCanvas!,
+          this.scratch.auxCanvas,
+          boostEffects(this.styleLayers),
+          state.phase,
+          c
+        );
+      }
+
+      const rendered3D = this.scene3d
+        ? this.scene3d.renderTo2D(ctx, scanvas, c, state.phase, effectiveZoom)
+        : false;
+
+      if (!rendered3D) {
+        if (this.composeLayers.length > 0) {
+          renderComposedIdentity(
+            ctx,
+            scanvas,
+            this.w,
+            this.h,
+            this.w / 2,
+            this.h / 2,
+            1,
+            0,
+            boostEffects(this.composeLayers),
+            state.phase,
+            c.seed
+          );
+        } else {
+          ctx.drawImage(scanvas, 0, 0);
+        }
+      }
+    } else if (!this.scene3d && this.styleLayers.length === 0 && this.composeLayers.length === 0) {
+      // Fast direct 2D path when single-block, 3D is off, and no style/composition effects are active
       const drawLayer = (img: HTMLCanvasElement, alpha: number, dx = 0, dy = 0) => {
         if (alpha <= 0.002) return;
         ctx.save();
         ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
         ctx.translate(cx + dx, cy + dy);
         if (Math.abs(rad) > 1e-5) ctx.rotate(rad);
-        if (Math.abs(state.zoom - 1) > 1e-5) ctx.scale(state.zoom, state.zoom);
+        if (Math.abs(effectiveZoom - 1) > 1e-5) ctx.scale(effectiveZoom, effectiveZoom);
         ctx.drawImage(img, -img.width / 2, -img.height / 2);
         ctx.restore();
       };
 
-      if (c.glow > 0) {
-        drawLayer(this.haloColored, c.glow / 165);
+      if (effectiveGlow > 0) {
+        drawLayer(this.haloColored, effectiveGlow / 165);
       }
 
       if (c.depth > 0) {
@@ -697,9 +1119,9 @@ export class MotionRenderer {
       const scanvas = this.scratch.subjectCanvas;
       sctx.clearRect(0, 0, scanvas.width, scanvas.height);
 
-      if (c.glow > 0) {
+      if (effectiveGlow > 0) {
         sctx.save();
-        sctx.globalAlpha = Math.min(1, c.glow / 165);
+        sctx.globalAlpha = Math.min(1, effectiveGlow / 165);
         sctx.drawImage(this.haloColored, 0, 0);
         sctx.restore();
       }
@@ -736,14 +1158,14 @@ export class MotionRenderer {
           this.assets.maskCanvas,
           this.assets.edgeCanvas,
           this.scratch.auxCanvas,
-          this.styleLayers,
+          boostEffects(this.styleLayers),
           state.phase,
           c
         );
       }
 
       const rendered3D = this.scene3d
-        ? this.scene3d.renderTo2D(ctx, scanvas, c, state.phase, state.zoom)
+        ? this.scene3d.renderTo2D(ctx, scanvas, c, state.phase, effectiveZoom)
         : false;
 
       if (!rendered3D) {
@@ -754,9 +1176,9 @@ export class MotionRenderer {
           this.h,
           cx,
           cy,
-          state.zoom,
+          effectiveZoom,
           rad,
-          this.composeLayers,
+          boostEffects(this.composeLayers),
           state.phase,
           c.seed
         );
@@ -768,18 +1190,47 @@ export class MotionRenderer {
         ctx,
         this.w,
         this.h,
-        this.postLayers,
+        boostEffects(this.postLayers),
         state.phase,
         c.seed,
         this.scratch
       );
     }
 
+    if (this.cinemaPost && (effectiveBloom > 0 || c.halation > 0 || c.color_grade !== 'none')) {
+      this.cinemaPost.apply(ctx, effectiveBloom, c.halation, c.color_grade);
+    }
+
     ctx.restore();
+  }
+
+  public getLayerBounds(): Record<string, LayerBounds> {
+    const out: Record<string, LayerBounds> = {};
+    for (const item of this.preparedLayers) {
+      out[item.layer.id] = {
+        x: item.layer.x,
+        y: item.layer.y,
+        w: Math.max(6, (item.tightW / this.w) * 100),
+        h: Math.max(5, (item.tightH / this.h) * 100),
+      };
+    }
+    if (this.logoOverlay) {
+      out['__logo__'] = {
+        x: this.cfg.logo_x,
+        y: this.cfg.logo_y,
+        w: Math.max(6, (this.logoOverlay.tightW / this.w) * 100),
+        h: Math.max(5, (this.logoOverlay.tightH / this.h) * 100),
+      };
+    }
+    return out;
   }
 
   public dispose(): void {
     this.scene3d?.dispose();
     this.scene3d = null;
+    this.shaderBackdrop?.dispose();
+    this.shaderBackdrop = null;
+    this.cinemaPost?.dispose();
+    this.cinemaPost = null;
   }
 }

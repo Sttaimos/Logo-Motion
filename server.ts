@@ -4,8 +4,9 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync, ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import ffmpegStatic from 'ffmpeg-static';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,17 +16,38 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 const EXPORT_ROOT = path.join(os.tmpdir(), 'logo-motion-studio-exports');
 fsSync.mkdirSync(EXPORT_ROOT, { recursive: true });
 
-function checkFfmpegAvailable(): boolean {
-  const res = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' });
-  return res.status === 0;
+function resolveFfmpegBinary(): string | null {
+  const candidates: string[] = [];
+  if (typeof ffmpegStatic === 'string' && ffmpegStatic.length > 0) {
+    candidates.push(ffmpegStatic);
+  }
+  candidates.push('ffmpeg');
+
+  for (const bin of candidates) {
+    if (bin !== 'ffmpeg') {
+      try {
+        if (!fsSync.existsSync(bin)) continue;
+        fsSync.chmodSync(bin, 0o755);
+      } catch {
+        // ignore chmod errors on read-only filesystems
+      }
+    }
+    const res = spawnSync(bin, ['-version'], { stdio: 'ignore' });
+    if (res.status === 0) {
+      return bin;
+    }
+  }
+  return null;
 }
 
-const HAS_FFMPEG = checkFfmpegAvailable();
+const FFMPEG_BIN = resolveFfmpegBinary();
+const HAS_FFMPEG = FFMPEG_BIN !== null;
 
 interface ExportJob {
   id: string;
   dir: string;
   format: 'mp4' | 'gif';
+  quality: 'standard' | 'hd2x';
   width: number;
   height: number;
   fps: number;
@@ -33,6 +55,8 @@ interface ExportJob {
   receivedFrames: number;
   status: 'uploading' | 'encoding' | 'done' | 'cancelled' | 'error';
   outputPath: string;
+  audioPath: string | null;
+  audioOffset: number;
   bytes: number;
   createdAt: number;
   activeProc: ChildProcess | null;
@@ -47,7 +71,11 @@ function runFfmpeg(job: ExportJob, args: string[]): Promise<void> {
       reject(new Error('Exportación cancelada.'));
       return;
     }
-    const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    if (!FFMPEG_BIN) {
+      reject(new Error('FFmpeg no está disponible en el servidor.'));
+      return;
+    }
+    const proc = spawn(FFMPEG_BIN, args, { stdio: ['ignore', 'ignore', 'pipe'] });
     job.activeProc = proc;
     let stderr = '';
     proc.stderr?.on('data', (chunk: Buffer) => {
@@ -107,6 +135,7 @@ async function createApp() {
 
     const body = (req.body ?? {}) as Record<string, unknown>;
     const format = body.format === 'gif' ? 'gif' : body.format === 'mp4' ? 'mp4' : null;
+    const quality = body.quality === 'hd2x' ? 'hd2x' : 'standard';
     const width = Number(body.width);
     const height = Number(body.height);
     const fps = Number(body.fps);
@@ -163,6 +192,7 @@ async function createApp() {
       id,
       dir,
       format,
+      quality,
       width,
       height,
       fps,
@@ -170,6 +200,8 @@ async function createApp() {
       receivedFrames: 0,
       status: 'uploading',
       outputPath: path.join(dir, `output.${format}`),
+      audioPath: null,
+      audioOffset: 0,
       bytes: 0,
       createdAt: Date.now(),
       activeProc: null,
@@ -177,6 +209,43 @@ async function createApp() {
     jobs.set(id, job);
     res.json({ id });
   });
+
+  const ALLOWED_AUDIO_EXTS = new Set(['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'webm']);
+  app.post(
+    '/api/export/:id/audio',
+    express.raw({ type: 'application/octet-stream', limit: '26mb' }),
+    async (req, res) => {
+      const { id } = req.params;
+      if (!JOB_ID_RE.test(id)) {
+        res.status(404).json({ error: 'Trabajo inexistente.' });
+        return;
+      }
+      const job = jobs.get(id);
+      if (!job) {
+        res.status(404).json({ error: 'Trabajo inexistente.' });
+        return;
+      }
+      if (job.status !== 'uploading' || job.format !== 'mp4') {
+        res.status(400).json({ error: 'Este trabajo no admite pista de audio.' });
+        return;
+      }
+      const buf = req.body as Buffer;
+      if (!Buffer.isBuffer(buf) || buf.length < 32) {
+        res.status(400).json({ error: 'Archivo de audio vacío.' });
+        return;
+      }
+      const rawExt = String(req.query.ext ?? 'mp3').toLowerCase().replace(/[^a-z0-9]/g, '');
+      const ext = ALLOWED_AUDIO_EXTS.has(rawExt) ? rawExt : 'mp3';
+      const offsetRaw = Number(req.query.offset ?? 0);
+      const safeOffset = Number.isFinite(offsetRaw) ? Math.max(0, Math.min(3600, offsetRaw)) : 0;
+
+      const audioPath = path.join(job.dir, `audio.${ext}`);
+      await fs.writeFile(audioPath, buf);
+      job.audioPath = audioPath;
+      job.audioOffset = safeOffset;
+      res.json({ ok: true });
+    }
+  );
 
   app.post(
     '/api/export/:id/frame/:index',
@@ -241,7 +310,9 @@ async function createApp() {
 
     try {
       if (job.format === 'mp4') {
-        await runFfmpeg(job, [
+        const crf = job.quality === 'hd2x' ? '15' : '17';
+        const durationSec = Math.max(0.2, job.totalFrames / job.fps);
+        const ffArgs: string[] = [
           '-hide_banner',
           '-loglevel',
           'error',
@@ -250,19 +321,52 @@ async function createApp() {
           String(job.fps),
           '-i',
           inputPattern,
-          '-an',
+        ];
+
+        if (job.audioPath && fsSync.existsSync(job.audioPath)) {
+          ffArgs.push(
+            '-ss',
+            job.audioOffset.toFixed(3),
+            '-t',
+            durationSec.toFixed(3),
+            '-i',
+            job.audioPath,
+            '-map',
+            '0:v:0',
+            '-map',
+            '1:a:0',
+            '-c:a',
+            'aac',
+            '-b:a',
+            '192k',
+            '-ar',
+            '48000',
+            '-shortest'
+          );
+        } else {
+          ffArgs.push('-an');
+        }
+
+        ffArgs.push(
           '-c:v',
           'libx264',
           '-preset',
           'fast',
           '-crf',
-          '17',
+          crf,
           '-pix_fmt',
           'yuv420p',
+          '-color_primaries',
+          'bt709',
+          '-color_trc',
+          'bt709',
+          '-colorspace',
+          'bt709',
           '-movflags',
           '+faststart',
-          job.outputPath,
-        ]);
+          job.outputPath
+        );
+        await runFfmpeg(job, ffArgs);
       } else {
         const palettePath = path.join(job.dir, 'palette.png');
         await runFfmpeg(job, [
@@ -299,17 +403,37 @@ async function createApp() {
         ]);
       }
 
-      // Remove intermediate frame PNGs & palette, keep final file for download
+      // Remove intermediate frame PNGs, audio & palette, keep final file for download
       const entries = await fs.readdir(job.dir);
       await Promise.all(
         entries
-          .filter((name) => name.startsWith('frame_') || name === 'palette.png')
+          .filter(
+            (name) =>
+              name.startsWith('frame_') || name.startsWith('audio.') || name === 'palette.png'
+          )
           .map((name) => fs.unlink(path.join(job.dir, name)).catch(() => undefined))
       );
 
       const stat = await fs.stat(job.outputPath);
       job.bytes = stat.size;
       job.status = 'done';
+
+      if (req.query.binary === '1') {
+        const mime = job.format === 'mp4' ? 'video/mp4' : 'image/gif';
+        const safeName =
+          typeof req.query.name === 'string'
+            ? req.query.name.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || 'logo-motion'
+            : 'logo-motion';
+        res.setHeader('Content-Type', mime);
+        res.setHeader('Content-Length', String(stat.size));
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeName}.${job.format}"`);
+        res.sendFile(job.outputPath, () => {
+          jobs.delete(job.id);
+          void cleanupJobDir(job.dir);
+        });
+        return;
+      }
 
       res.json({
         id: job.id,
